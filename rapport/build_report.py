@@ -1,24 +1,26 @@
-"""Build the reviewable SmartPredict report from verified, attributed facts.
+"""Build the SmartPredict report (PDF) from the evidence archived in docs/evidence/.
 
 Run from the repository root: python rapport/build_report.py
-The numerical results reported from the distributed cluster belong to Ayman's
-2026-11-21/22 live run; this script does not benchmark or train anything.
+Scores, error analysis and KPI curves are computed here from the exported CSV files;
+this script does not train or benchmark anything.
 """
 
 import csv
 import html
 import json
+import math
 import re
 from pathlib import Path
 
-from reportlab.graphics.shapes import Drawing, Line, Polygon, Rect, String
+from reportlab.graphics.shapes import Circle, Drawing, Line, Polygon, Rect, String
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
 from reportlab.platypus import (
-    HRFlowable, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate,
+    HRFlowable, Image, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate,
     Spacer, Table, TableStyle,
 )
 
@@ -37,12 +39,50 @@ GBT = sorted((row for row in COMPARISON if row["candidate"] == "M3"),
 
 def decimal(value, places=2):
     return f"{float(value):.{places}f}".replace(".", ",")
+
+
+def read_csv(path):
+    with path.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+EVIDENCE = ROOT / "docs" / "evidence"
+KPIS = {(row["metric_name"], row["dimension_value"]): float(row["metric_value"])
+        for row in read_csv(EVIDENCE / "kpi_snapshot_164.csv")}
+IMPORTANCES = [(row["feature"], float(row["importance"]))
+               for row in read_csv(EVIDENCE / "model_v001" / "feature_importances.csv")]
+# Official test: (true capped RUL, predicted RUL) for the last observed cycle of 100 engines.
+TEST = [(float(row["target_rul"]), float(row["predicted_rul_cycles"]))
+        for row in read_csv(EVIDENCE / "model_v001" / "predictions_test.csv")]
+
+
+def rmse(pairs):
+    return math.sqrt(sum((p - t) ** 2 for t, p in pairs) / len(pairs))
+
+
+def mae(pairs):
+    return sum(abs(p - t) for t, p in pairs) / len(pairs)
+
+
+def band(rul):
+    return 0 if rul <= 20 else 1 if rul <= 50 else 2
+
+
+TEST_RMSE, TEST_MAE = rmse(TEST), mae(TEST)
+TEST_MEAN = sum(t for t, _ in TEST) / len(TEST)
+TEST_R2 = 1 - sum((p - t) ** 2 for t, p in TEST) / sum((t - TEST_MEAN) ** 2 for t, _ in TEST)
+MEDIAN_RMSE = rmse([(t, 105.0) for t, _ in TEST])  # B0 applied to the same 100 engines
+BY_BAND = [[pair for pair in TEST if band(pair[0]) == index] for index in range(3)]
+CONFUSION = [[sum(band(p) == column for _, p in BY_BAND[line]) for column in range(3)]
+             for line in range(3)]
+WITHIN = {limit: sum(abs(p - t) <= limit for t, p in TEST) for limit in (10, 20)}
 NAVY = colors.HexColor("#13243A")
 BLUE = colors.HexColor("#2563A6")
 TEAL = colors.HexColor("#0D766E")
 PALE = colors.HexColor("#EAF1F7")
 MUTED = colors.HexColor("#526476")
 LIGHT = colors.HexColor("#F5F8FB")
+RED = colors.HexColor("#C2413B")
 
 styles = getSampleStyleSheet()
 styles.add(ParagraphStyle(
@@ -167,12 +207,13 @@ def architecture_diagram():
     box(d, 257, 14, 105, 34, "PostgreSQL")
     box(d, 407, 14, 87, 34, "Streamlit")
     arrow(d, 131, 144, 131, 48)
-    arrow(d, 399, 93, 202, 31)
+    d.add(Line(399, 93, 172, 93, strokeColor=BLUE, strokeWidth=1.4))
+    arrow(d, 172, 93, 172, 48)
     arrow(d, 202, 31, 257, 31)
     arrow(d, 362, 31, 407, 31)
-    d.add(String(4, 117, "Voie froide : historique, KPI, entraînement", fontName="Helvetica",
+    d.add(String(140, 122, "Voie froide : historique, KPI, entraînement", fontName="Helvetica",
                  fontSize=8, fillColor=MUTED))
-    d.add(String(4, 65, "Voie chaude : scoring des nouveaux événements", fontName="Helvetica",
+    d.add(String(181, 66, "Voie chaude : scoring des nouveaux événements", fontName="Helvetica",
                  fontSize=8, fillColor=MUTED))
     return d
 
@@ -192,6 +233,86 @@ def bands_chart():
     return d
 
 
+def axis_text(d, x, y, text, anchor="middle", size=7.5, bold=False, color=MUTED):
+    d.add(String(x, y, text, fontName="Helvetica-Bold" if bold else "Helvetica",
+                 fontSize=size, fillColor=color, textAnchor=anchor))
+
+
+def hbar_chart(rows, *, label_width=150, bar_width=270, highlight=(), places=2, zero=0.0):
+    """Horizontal bars with the value written at the end of each bar."""
+    step = 17
+    d = Drawing(500, step * len(rows) + 4)
+    maximum = max(value for _, value in rows)
+    for index, (label, value) in enumerate(rows):
+        y = step * (len(rows) - 1 - index) + 4
+        axis_text(d, label_width - 8, y + 3, label, "end", 8, color=NAVY)
+        width = (value - zero) / (maximum - zero) * bar_width
+        d.add(Rect(label_width, y, width, 11, strokeColor=None,
+                   fillColor=TEAL if label in highlight else BLUE))
+        axis_text(d, label_width + width + 5, y + 2.5, decimal(value, places), "start", 8, True, NAVY)
+    return d
+
+
+def scatter_chart():
+    """Predicted RUL against true RUL for the 100 official test engines."""
+    d = Drawing(500, 196)
+    left, bottom, size_x, size_y = 60, 34, 300, 152
+    def px(value): return left + value / 130 * size_x
+    def py(value): return bottom + value / 130 * size_y
+    for tick in (0, 20, 50, 75, 100, 125):
+        d.add(Line(left, py(tick), left + size_x, py(tick), strokeColor=colors.HexColor("#E1E9F0"),
+                   strokeWidth=0.6))
+        axis_text(d, left - 6, py(tick) - 2.5, str(tick), "end")
+        axis_text(d, px(tick), bottom - 12, str(tick))
+    d.add(Line(px(0), py(0), px(125), py(125), strokeColor=MUTED, strokeWidth=0.9,
+               strokeDashArray=[3, 2]))
+    for truth, predicted in TEST:
+        far = abs(predicted - truth) > 30
+        d.add(Circle(px(truth), py(predicted), 2.5, strokeColor=None,
+                     fillColor=RED if far else BLUE, fillOpacity=0.75))
+    axis_text(d, left + size_x / 2, 6, "RUL réel (cycles, plafonné à 125)", size=8, color=NAVY)
+    axis_text(d, left, bottom + size_y + 1, "RUL prédit (cycles)", "start", 8, color=NAVY)
+    far_count = sum(abs(p - t) > 30 for t, p in TEST)
+    d.add(Circle(384, 148, 3, strokeColor=None, fillColor=BLUE))
+    axis_text(d, 392, 145, f"erreur de 30 cycles ou moins ({100 - far_count})", "start", 7, color=NAVY)
+    d.add(Circle(384, 133, 3, strokeColor=None, fillColor=RED))
+    axis_text(d, 392, 130, f"erreur de plus de 30 ({far_count})", "start", 7, color=NAVY)
+    d.add(Line(378, 120, 390, 120, strokeColor=MUTED, strokeDashArray=[3, 2]))
+    axis_text(d, 394, 117.5, "prédiction parfaite", "start", 7, color=NAVY)
+    return d
+
+
+def sensor_chart(sensor, title):
+    """Mean of one sensor per 50-cycle band (Gold KPI), train split."""
+    points = sorted((int(key.split(":")[1]), value) for (name, key), value in KPIS.items()
+                    if name == f"{sensor}_mean" and key.startswith("train:"))
+    d = Drawing(245, 140)
+    left, bottom, size_x, size_y = 42, 28, 195, 88
+    low, high = min(v for _, v in points), max(v for _, v in points)
+    def px(i): return left + i / (len(points) - 1) * size_x
+    def py(v): return bottom + (v - low) / (high - low) * size_y
+    for value in (low, (low + high) / 2, high):
+        d.add(Line(left, py(value), left + size_x, py(value),
+                   strokeColor=colors.HexColor("#E1E9F0"), strokeWidth=0.6))
+        axis_text(d, left - 5, py(value) - 2.5, decimal(value, 1), "end", 7)
+    for index in range(len(points) - 1):
+        d.add(Line(px(index), py(points[index][1]), px(index + 1), py(points[index + 1][1]),
+                   strokeColor=BLUE, strokeWidth=1.6))
+    for index, (start, value) in enumerate(points):
+        d.add(Circle(px(index), py(value), 2.3, fillColor=BLUE, strokeColor=None))
+        axis_text(d, px(index), bottom - 11, str(start), size=6.5)
+    axis_text(d, left + size_x / 2, 5, "premier cycle de la bande de 50", size=7)
+    axis_text(d, left, 128, title, "start", 8, True, NAVY)
+    return d
+
+
+def figure(file_name, width, caption):
+    path = EVIDENCE / file_name
+    pixel_width, pixel_height = ImageReader(str(path)).getSize()
+    return KeepTogether([Image(str(path), width=width, height=width * pixel_height / pixel_width),
+                         Spacer(1, 4), para(caption, "MutedX")])
+
+
 def page_decoration(canvas, doc):
     canvas.saveState()
     width, height = A4
@@ -200,256 +321,399 @@ def page_decoration(canvas, doc):
         canvas.line(48, height - 39, width - 48, height - 39)
         canvas.setFont("Helvetica-Bold", 7.5)
         canvas.setFillColor(MUTED)
-        canvas.drawString(48, height - 31, "SMARTPREDICT  |  RAPPORT D'INTÉGRATION")
+        canvas.drawString(48, height - 31, "SMARTPREDICT  |  PIPELINE BIG DATA DE BOUT EN BOUT")
     canvas.setStrokeColor(colors.HexColor("#D5E0EA"))
     canvas.line(48, 39, width - 48, 39)
     canvas.setFont("Helvetica", 7.5)
     canvas.setFillColor(MUTED)
-    canvas.drawString(48, 28, "NASA C-MAPSS FD001  |  22 novembre 2026")
+    canvas.drawString(48, 28, "Mohammed Reda Zelmati  -  Ayman El Baida  |  Décembre 2026")
     canvas.drawRightString(width - 48, 28, f"Page {doc.page}")
     canvas.restoreState()
 
 
 story = []
-story += [Spacer(1, 65), para("SMARTPREDICT", "CoverTitle"),
-          para("Pipeline Big Data de maintenance prédictive", "CoverSub"),
-          para("Rapport d'intégration - NASA C-MAPSS FD001", "CoverSub"),
-          Spacer(1, 28), HRFlowable(width="65%", color=TEAL, thickness=2, hAlign="CENTER"),
-          Spacer(1, 25), para("Binôme : Mohammed Reda Zelmati et Ayman El Baida", "CoverSub"),
-          para("22 novembre 2026  |  Version pour revue croisée", "CoverSub"),
-          Spacer(1, 45),
-          para("<b>Traçabilité.</b> Les mesures du cluster et du modèle présentées ici proviennent des essais "
-               "rapportés par Ayman sur son PC. Reda a vérifié localement les fichiers FD001, le code, les "
-               "tests légers et la configuration Compose. Les limites de preuve sont indiquées explicitement.",
-               "BodyX"), PageBreak()]
+story += [Spacer(1, 95), para("SMARTPREDICT", "CoverTitle"),
+          para("Pipeline Big Data de bout en bout pour la maintenance prédictive", "CoverSub"),
+          para("Prédire le nombre de cycles restants avant la panne d'un turboréacteur", "CoverSub"),
+          Spacer(1, 22), HRFlowable(width="65%", color=TEAL, thickness=2, hAlign="CENTER"),
+          Spacer(1, 22), para("Mohammed Reda Zelmati  -  Ayman El Baida", "CoverSub"),
+          para("Modules : Big Data Plateformes et Big Data Analytics", "CoverSub"),
+          para("Enseignante : Pr. El Ghali Btihal", "CoverSub"),
+          para("Décembre 2026", "CoverSub"),
+          Spacer(1, 35),
+          table(["Résultat clé", "Valeur"], [
+              ("Modèle retenu", "GBTRegressor (Spark ML), profondeur 5, 60 itérations, pas 0,05"),
+              ("Test officiel NASA, 100 moteurs", f"RMSE {decimal(TEST_RMSE)} cycles, MAE {decimal(TEST_MAE)} cycles"),
+              ("Référence simple (médiane) sur le même test", f"RMSE {decimal(MEDIAN_RMSE)} cycles"),
+              ("Flux temps réel", "13 096 événements prédits, 0 rejet, latence médiane 4,2 s"),
+              ("Cluster", "1 master + 2 workers Spark, 1 NameNode + 2 DataNodes, réplication 2"),
+          ], [210, 288]), PageBreak()]
 
-story += [section("1. Synthèse et périmètre"),
-          para("L'objectif est de prédire le <b>remaining useful life</b> (RUL) d'un turbofan simulé, en "
-               "cycles restants, à partir de mesures disponibles au cycle observé. Le modèle répond à une "
-               "seule tâche : la régression, avec une cible plafonnée à 125 cycles. Le pipeline relie Kafka, "
-               "Spark Structured Streaming, HDFS, Spark SQL, Spark ML, PostgreSQL et Streamlit sur un cluster "
-               "Docker distribué simulé."),
-          para("La fiche enseignante demande un dépôt reproductible, deux workers Spark, deux DataNodes HDFS, "
-               "une réplication à 2, trois techniques ML avec tuning, une évaluation indépendante, une "
-               "reprise streaming, un rapport de 20 pages maximum et une vidéo d'environ 10 minutes. Le code "
-               "des lots R1 à R7 est fusionné dans `main`. Le présent document couvre R8 ; la vidéo "
-               "enregistrée et la preuve de validation pédagogique du sujet restent à joindre."),
-          sub("Résultat principal rapporté"),
-          table(["Élément", "Constat"], [
-              ("Modèle", "GBTRegressor, profondeur 5, 60 itérations, pas 0,05 ; PipelineModel v001 sauvegardé dans HDFS"),
-              ("Validation", "RMSE 22,37 et MAE 17,14 sur 60 snapshots de 20 moteurs train tenus à l'écart"),
-              ("Test officiel", "RMSE 17,23 et MAE 12,77 sur les 100 derniers cycles observés des moteurs test"),
-              ("Streaming", "13 096 événements test scorés et écrits dans PostgreSQL, avec UPSERT idempotent"),
-          ], [115, 383]),
-          Spacer(1, 13),
-          para("<b>Interprétation.</b> Une erreur quadratique moyenne d'environ 17 cycles sur les observations "
-               "terminales est compatible avec une démonstration de maintenance prédictive, mais ne donne pas "
-               "une garantie opérationnelle. Le jeu FD001 est simulé, la métrique est calculée sur un seul "
-               "sous-ensemble et la latence publiée concerne un replay en rafale."), PageBreak()]
+story += [section("1. Objectif et réponse à la fiche de projet"),
+          para("Une panne de moteur coûte cher, et une révision faite trop tôt gaspille du potentiel. "
+               "SmartPredict estime, à chaque cycle, le <b>RUL</b> (<i>remaining useful life</i>) : le nombre de "
+               "cycles restants avant la panne. La tâche ML est unique : une <b>régression</b>, avec une cible en "
+               "cycles, plafonnée à 125. Le résultat est traduit en trois états pour l'équipe de maintenance : "
+               "CRITICAL (20 cycles ou moins), WARNING (de 20 à 50) et HEALTHY (plus de 50)."),
+          para("Le système suit deux voies à partir d'un même topic Kafka. La <b>voie froide</b> archive le flux "
+               "dans HDFS, calcule les indicateurs et entraîne le modèle. La <b>voie chaude</b> charge ce modèle "
+               "et prédit sur les nouveaux événements, jusqu'au tableau de bord."),
+          sub("Correspondance avec les exigences"),
+          table(["Exigence de la fiche", "Réalisation", "Section"], [
+              ("Un master et deux workers Spark", "`spark-master`, `spark-worker-1`, `spark-worker-2` ; tous les jobs sont soumis à `spark://spark-master:7077`", "3"),
+              ("NameNode, deux DataNodes, réplication 2, volumes distincts", "`dfs.replication=2` ; un volume Docker par nœud ; `fsck` : réplication moyenne 2,0", "3"),
+              ("Source Kafka pour Structured Streaming", "Topic `engine.measurements.v1`, 3 partitions ; producteur Python qui rejoue les fichiers NASA", "2, 6"),
+              ("Archivage HDFS en Parquet, analyses batch", "Bronze, Silver et Gold ; indicateurs en Spark SQL", "4"),
+              ("Trois techniques ML, puis tuning", "Régression linéaire, forêt aléatoire, gradient boosting ; huit réglages du GBT", "5"),
+              ("Référence simple, train et test séparés, MAE ou RMSE", "Médiane ; séparation par moteur ; test officiel NASA utilisé une seule fois", "5"),
+              ("Modèle chargé au démarrage du streaming", "`PipelineModel` relu depuis HDFS après contrôle du manifeste", "6"),
+              ("Prédictions et indicateurs dans une base", "PostgreSQL : tables `predictions`, `batch_kpis`, `model_registry`", "6"),
+              ("Tableau de bord actualisé (bonus)", "Streamlit, rafraîchi toutes les 5 secondes", "6"),
+              ("Vérification d'une reprise", "Arrêts et redémarrages sur checkpoints, sans perte ni doublon", "6"),
+          ], [165, 285, 48]),
+          PageBreak()]
 
 story += [section("2. Cas métier, données et qualité"),
-          para("FD001 vient du jeu simulé NASA Prognostics Center of Excellence, obtenu via le miroir PHM "
-               "Society le 21 novembre 2026. La page du miroir demande l'attribution, sans licence explicite "
-               "de redistribution trouvée. Les fichiers restent dans `data/raw/`, hors Git. Chaque ligne "
-               "train/test contient 26 champs : identifiant moteur, cycle, 3 réglages et 21 capteurs."),
-          table(["Fichier", "Volume vérifié", "Usage"], [
-              ("train_FD001.txt", "20 631 cycles, 100 moteurs", "Apprentissage et validation par groupes de moteurs"),
-              ("test_FD001.txt", "13 096 cycles, 100 autres moteurs", "Replay et test officiel seulement"),
-              ("RUL_FD001.txt", "100 valeurs", "Vérité du dernier cycle observé de chaque moteur test"),
-          ], [115, 145, 238]),
-          Spacer(1, 9),
-          para("Les cycles commencent à 1 et sont consécutifs pour chaque moteur. Les valeurs sont numériques "
-               "finies ; les trois fichiers ont été contrôlés par SHA-256 (hashes complets dans "
-               "`docs/data-card.md`). Onze RUL officiels test dépassent 125 et sont plafonnés pour l'évaluation."),
-          sub("Contrat et absence de fuite"),
-          bullet("L'événement Kafka V1 a 33 champs, dont 24 mesures ; il ne contient jamais de vrai RUL, de cycle de panne ou de maximum futur."),
-          bullet("La clé Kafka est `fd001:<source_split>:<engine_id>` ; l'identifiant d'événement inclut aussi le cycle. `event_ts` est simulé en UTC, `published_at` est l'heure réelle de publication."),
-          bullet("Le RUL train vaut `min(125, dernier_cycle_train - cycle)` ; le RUL test terminal vient uniquement de `RUL_FD001.txt`, jamais de la longueur observée du test."),
-          bullet("Les 25 features sont `cycle`, 3 réglages et 21 capteurs dans un ordre fixé par `contracts/feature_columns.json` ; aucun identifiant, timestamp, label ou statistique future n'entre dans le modèle."),
-          sub("Qualité Bronze et Silver"),
-          para("Bronze conserve les événements valides et peut contenir plusieurs occurrences physiques d'un "
-               "même cycle après replay. Silver refuse les mesures contradictoires et déduplique les répétitions "
-               "identiques. Dans l'essai rapporté, le test Bronze contenait 13 508 lignes physiques pour "
-               "13 096 lignes logiques, soit 412 doublons de replay, sans les qualifier d'erreurs. Les valeurs "
-               "manquantes publiées sont à 0 % <b>par contrat</b> : les événements invalides sont rejetés en "
-               "amont et leur nombre est journalisé par l'archive."), PageBreak()]
+          para("Les données viennent du jeu <b>C-MAPSS</b> (<i>Turbofan Engine Degradation Simulation</i>) du NASA "
+               "Prognostics Center of Excellence. Nous utilisons le sous-ensemble <b>FD001</b> : une seule condition "
+               "de vol et un seul mode de panne, la dégradation du compresseur haute pression. Les données sont "
+               "simulées. Elles ont été téléchargées le 21 novembre 2026 depuis le miroir PHM Society, qui demande "
+               "de citer la source et n'affiche pas de licence de redistribution explicite : les fichiers restent "
+               "donc hors du dépôt Git, dans `data/raw/`."),
+          table(["Fichier", "Volume", "Contenu et usage"], [
+              ("`train_FD001.txt`", "20 631 lignes, 100 moteurs", "Trajectoires complètes jusqu'à la panne : apprentissage et validation"),
+              ("`test_FD001.txt`", "13 096 lignes, 100 autres moteurs", "Trajectoires coupées avant la panne : flux temps réel et test final"),
+              ("`RUL_FD001.txt`", "100 valeurs", "Vrai RUL au dernier cycle de chaque moteur test ; jamais envoyé dans Kafka"),
+          ], [115, 155, 228]),
+          Spacer(1, 6),
+          para("Une ligne correspond à <b>un moteur à un cycle</b> (un vol). Elle contient l'identifiant du moteur, le "
+               "numéro de cycle, 3 réglages de vol et 21 capteurs. La durée de vie des moteurs d'entraînement va de "
+               f"{KPIS['trajectory_min_cycles', 'all']:.0f} à {KPIS['trajectory_max_cycles', 'all']:.0f} cycles, "
+               f"avec une moyenne de {decimal(KPIS['trajectory_mean_cycles', 'all'], 1)} et une médiane de "
+               f"{KPIS['trajectory_median_cycles', 'all']:.0f}."),
+          sub("L'événement Kafka : un contrat strict de 33 champs"),
+          table(["Groupe", "Champs", "Rôle"], [
+              ("Identité", "`run_id`, `event_id`, `engine_id`, `cycle`, `source_split`", "`event_id` = `fd001:<split>:<moteur>:<cycle>` ; `run_id` (UUID) distingue chaque session de replay"),
+              ("Horodatage", "`event_ts`, `published_at`", "Date simulée de la mesure (UTC) et heure réelle de publication, qui sert à mesurer la latence"),
+              ("Version", "`schema_version`, `dataset`", "Permet de refuser un format inconnu"),
+              ("Mesures", "3 `op_setting`, 21 `sensor`", "Les seules grandeurs physiques disponibles au moment de la prédiction"),
+          ], [70, 195, 233]),
+          sub("Cible et absence de fuite"),
+          para("À l'entraînement, `RUL = min(125, dernier_cycle - cycle)`. Le plafond de 125 traduit un fait physique : "
+               "un moteur neuf ne montre aucune usure mesurable, et demander au modèle de distinguer 200 de 250 cycles "
+               "restants n'a pas de sens. Le vrai RUL, le dernier cycle ou toute statistique future sont interdits dans "
+               "l'événement : un message qui contient un champ en plus, même vide, est rejeté."),
+          PageBreak(),
+          sub("Les 25 variables explicatives"),
+          para("Le modèle reçoit le cycle, les 3 réglages et les 21 capteurs, dans un ordre fixé par "
+               "`contracts/feature_columns.json`. Les capteurs les plus informatifs sont présentés ci-dessous."),
+          table(["Capteur", "Grandeur physique (documentation C-MAPSS)", "Évolution quand le moteur s'use"], [
+              ("`sensor_04`", "Température en sortie de turbine basse pression", "Augmente"),
+              ("`sensor_11`", "Pression statique en sortie du compresseur haute pression", "Augmente"),
+              ("`sensor_12`", "Débit de carburant rapporté à cette pression", "Diminue"),
+              ("`sensor_09`, `sensor_14`", "Vitesse de rotation du corps haute pression (brute et corrigée)", "Varie selon le moteur"),
+              ("`sensor_07`", "Pression totale en sortie du compresseur haute pression", "Diminue"),
+              ("`sensor_15`", "Taux de dilution", "Augmente"),
+          ], [120, 250, 128]),
+          Spacer(1, 6),
+          para("Sept colonnes sont <b>constantes</b> dans FD001, car il n'y a qu'une condition de vol : `op_setting_3` et "
+               "les capteurs 01, 05, 10, 16, 18 et 19. Elles n'apportent aucune information. Nous les avons gardées pour "
+               "que le contrat reste complet ; la section 5 montre leur effet, très différent selon l'algorithme."),
+          sub("Contrôles de qualité"),
+          table(["Moment", "Contrôle", "Résultat mesuré"], [
+              ("Fichiers source", "Empreintes SHA-256, 26 champs par ligne, valeurs finies, cycles consécutifs", "Conforme, 0 valeur manquante"),
+              ("Producteur", "Validation de chaque événement avant l'envoi", "0 rejet sur 20 631 et 13 096 événements"),
+              ("Entrée Spark", "33 clés exactes, types, UTC, cohérence entre clé et identifiant", "4 événements invalides injectés : 4 rejetés"),
+              ("Silver", "Doublons identiques supprimés ; mesures contradictoires = arrêt du job", "412 doublons de replay supprimés, 0 conflit"),
+          ], [85, 265, 148]),
+          Spacer(1, 6),
+          para("Les 412 doublons ne sont pas des erreurs : ils viennent de nos replays de test. Bronze garde tout ce qui "
+               "est arrivé ; la version logique, sans doublon, est construite ensuite. Ce comptage décrit l'état de "
+               "Bronze au 22 novembre 2026, date du calcul des indicateurs."),
+          PageBreak()]
 
-story += [section("3. Architecture et reproduction"), architecture_diagram(),
-          para("Kafka 3.8.1 KRaft alimente deux jobs Structured Streaming. L'archive écrit le Bronze Parquet "
-               "dans HDFS 3.3.6 avec un checkpoint exclusif `archive_v1`. L'inférence charge au démarrage "
-               "le PipelineModel sauvegardé, vérifie le hash du schéma de features, puis écrit les prédictions "
-               "dans PostgreSQL 16 avec un checkpoint `inference_v1`. Spark 3.5.3 / PySpark 3.5.3, Scala "
-               "2.12 et Java 17 s'exécutent sur un master et deux workers ; HDFS a un NameNode, deux "
-               "DataNodes, des volumes distincts et une réplication de 2."),
-          sub("Séquence de lancement"),
-          table(["Étape", "Commande ou condition vérifiable"], [
-              ("1. Préparer", "Placer les trois fichiers FD001 dans `data/raw/`, copier `.env.example` vers `.env`, mesurer la RAM, puis `docker compose config --quiet`."),
-              ("2. Cluster", "Démarrer Kafka, HDFS, Spark et Postgres par phases ; lancer `scripts/bootstrap.sh --strict` dans `spark-client`."),
-              ("3. Historique", "Démarrer `spark-archive` avant le replay train ; vérifier 20 631 cycles logiques ; arrêter l'archive pour les jobs lourds si la RAM manque."),
-              ("4. Batch / ML", "Lancer `scripts/run_batch.sh`, entraîner v001 une fois et vérifier le rechargement du PipelineModel."),
-              ("5. Flux test", "Démarrer l'archive et l'inférence avant le replay test ; attendre 13 096 événements, puis lancer l'évaluation officielle une seule fois."),
-              ("6. Visualiser", "Ouvrir Streamlit sur le port 8501 ; sélectionner le run complet pour voir les 100 moteurs."),
-          ], [100, 398]),
-          Spacer(1, 9),
-          para("Le README contient les commandes copiables. Les checkpoints, volumes HDFS et données SQL sont "
-               "persistants ; il ne faut pas lancer `docker compose down -v`. Sur le PC de Reda, 4,72 Gio "
-               "étaient disponibles au contrôle R8, donc le cluster n'a pas été démarré ici. Les essais "
-               "distribués ont été rapportés depuis le PC d'Ayman."), PageBreak()]
+story += [section("3. Architecture et lancement"), architecture_diagram(),
+          sub("Rôle des conteneurs"),
+          table(["Conteneur", "Rôle", "Version", "Ressources"], [
+              ("`kafka`", "Reçoit et conserve les événements 7 jours ; mode KRaft, sans ZooKeeper", "3.8.1", "tas 512 Mo"),
+              ("`namenode`", "Annuaire HDFS : sait où se trouve chaque bloc", "Hadoop 3.3.6", "tas 512 Mo"),
+              ("`datanode-1`, `datanode-2`", "Stockent les blocs, chacun sur son volume ; chaque bloc existe deux fois", "Hadoop 3.3.6", "tas 384 Mo chacun"),
+              ("`spark-master`", "Attribue les cœurs et la mémoire aux applications", "Spark 3.5.3", "384 Mo"),
+              ("`spark-worker-1`, `spark-worker-2`", "Exécutent les tâches", "Spark 3.5.3", "2 cœurs, 1 Gio chacun"),
+              ("`spark-archive`", "Driver de la voie froide : Kafka vers HDFS", "PySpark 3.5.3", "768 Mo"),
+              ("`spark-inference`", "Driver de la voie chaude : Kafka vers PostgreSQL", "PySpark 3.5.3", "768 Mo"),
+              ("`postgres`", "Prédictions, indicateurs et registre du modèle", "16", "cache 64 Mo"),
+              ("`dashboard`", "Interface Streamlit ; lit uniquement PostgreSQL", "1.39.0", "-"),
+          ], [125, 205, 78, 90]),
+          sub("Choix techniques"),
+          table(["Choix", "Raison"], [
+              ("Kafka entre la source et Spark", "Découple la production de la consommation : deux jobs lisent le même flux à leur rythme, et le flux est rejouable pendant 7 jours"),
+              ("Parquet dans HDFS", "Format en colonnes, compressé, avec schéma : Spark ne lit que les colonnes utiles"),
+              ("Spark ML plutôt que XGBoost", "La fiche demande Spark ML ; `GBTRegressor` est de la même famille (gradient boosting) et le pipeline complet se recharge tel quel en streaming"),
+              ("PostgreSQL", "Clé primaire et `ON CONFLICT` : écriture idempotente ; SQL simple pour le tableau de bord"),
+              ("Clé Kafka = moteur", "Tous les cycles d'un moteur vont dans la même partition : leur ordre est garanti"),
+          ], [140, 358]),
+          PageBreak(),
+          sub("Partage des ressources Spark"),
+          para("Le cluster offre 4 cœurs. Chaque application en prend 2 (`spark.cores.max=2`), soit un exécuteur de 1 cœur "
+               "et 450 Mo sur <b>chaque</b> worker. L'archive et l'inférence tournent ainsi en même temps, chacune "
+               "répartie sur les deux workers. Un troisième job doit attendre : on arrête donc l'archive avant un "
+               "entraînement."),
+          figure("spark_master_2026-12-17.jpg", 450, "Figure 1. Interface du master Spark le 17 décembre 2026 : deux workers actifs, "
+                 "quatre cœurs utilisés, archive et inférence en cours d'exécution."),
+          sub("Guide de lancement"),
+          table(["Étape", "Commande", "Vérification"], [
+              ("1. Préparer", "Copier `.env.example` vers `.env`, placer les 3 fichiers dans `data/raw/`, puis `docker compose build`", "`docker compose config --quiet`"),
+              ("2. Cluster", "`docker compose up -d`", "`docker compose ps` : services healthy"),
+              ("3. Initialiser", "`docker compose run --rm spark-client bash scripts/bootstrap.sh --strict`", "Topic, dossiers HDFS et tables SQL créés"),
+              ("4. Historique", "`docker compose --profile jobs up -d spark-archive`, puis `scripts/run_train_replay.sh`", "20 631 lignes dans Bronze"),
+              ("5. Batch", "Arrêter l'archive, puis `scripts/run_batch.sh`", "Silver 20 631 lignes ; 164 indicateurs"),
+              ("6. Modèle", "`spark-submit batch/train_models.py --version v001`", "Pipeline et manifeste dans HDFS"),
+              ("7. Temps réel", "`docker compose --profile jobs --profile dashboard up -d`, puis `scripts/run_test_replay.sh`", "`localhost:8501` se met à jour"),
+              ("8. Évaluer", "`scripts/run_evaluate.sh` (refuse un second passage)", "RMSE et MAE officiels"),
+          ], [75, 275, 148]),
+          Spacer(1, 6),
+          para("Les scripts des étapes 4 à 8 se lancent dans le conteneur `spark-client` ; les commandes complètes sont dans "
+               "le README. Prévoir 16 Go de RAM : les conteneurs de base occupent environ 3,3 Gio. Interfaces : Spark sur "
+               "le port 8080, HDFS sur 9870, tableau de bord sur 8501. Les volumes gardent les données entre deux "
+               "lancements ; l'option `-v` de `docker compose down` les effacerait."),
+          PageBreak()]
 
-story += [section("4. Analyse batch et indicateurs"),
-          para("Le job `batch/prepare.py` lit le Bronze réel, contrôle la complétude du train "
-               "(20 631 cycles / 100 moteurs), les trajectoires consécutives et le RUL terminal nul. "
-               "Il écrit Silver train étiqueté dans HDFS. `batch/kpis.py` utilise Spark SQL pour publier "
-               "un snapshot Gold et `batch/publish_kpis.py` l'insère de façon idempotente dans PostgreSQL."),
-          sub("Bandes de RUL train - comptes rapportés"), bands_chart(),
-          para("Les trois bandes totalisent 20 631 cycles. Les 100 moteurs passent par les bandes proches "
-               "de la panne ; compter les <i>cycles</i> par bande est plus informatif que compter les moteurs, "
-               "qui donnerait 100 dans chaque bande."),
-          table(["Famille KPI", "Résultat / lecture"], [
-              ("Mesures et moteurs", "20 631 train et 13 096 test ; 100 moteurs distincts dans chaque split."),
-              ("Trajectoires train", "Min, moyenne, médiane et max des longueurs calculés sur Silver/Bronze logique."),
-              ("Capteurs", "Moyenne et écart type de 02, 04, 07, 11, 12 par split et bande de cycle triable. Exemple rapporté : sensor_04 de 1403,0 à 1428,6 ; sensor_12 de 521,9 à 519,7 sur les bandes train."),
-              ("Qualité", "0 doublon Bronze train, 412 test dus à des replays ; 0 % de mesures manquantes dans les lignes acceptées."),
-          ], [130, 368]),
-          Spacer(1, 8),
-          para("Ayman a exécuté le dernier code KPI sur son cluster et a rapporté 164 lignes pour un snapshot. "
-               "Le détail et les commandes sont reliés à la revue de la PR #2 dans la matrice de validation."),
+story += [section("4. Analyse batch"),
+          para("La voie froide suit trois niveaux, tous en Parquet dans HDFS. Chaque niveau peut être recalculé à partir du "
+               "précédent."),
+          table(["Niveau", "Contenu", "Job"], [
+              ("Bronze", "Événements valides, tels que reçus, avec partition et offset Kafka ; partitionné par `source_split`", "`streaming/archive.py`"),
+              ("Silver", "Train dédoublonné, trajectoires vérifiées, RUL calculé : 20 631 lignes", "`batch/prepare.py`"),
+              ("Gold", "164 indicateurs Spark SQL, identifiés par une empreinte du contenu", "`batch/kpis.py`"),
+          ], [60, 308, 130]),
+          Spacer(1, 4),
+          para("`batch/publish_kpis.py` copie ensuite Gold dans la table `batch_kpis`. L'identifiant de l'instantané est une "
+               "empreinte SHA-256 des données : relancer le calcul sur les mêmes données remplace le même instantané, sans "
+               "créer de doublon."),
+          sub("Répartition des cycles d'entraînement par niveau de RUL"),
+          bands_chart(),
+          para("Seuls 10 % des cycles sont critiques (RUL de 20 ou moins). Le modèle voit donc beaucoup plus de moteurs "
+               "sains que de moteurs proches de la panne, alors que ce sont ces derniers qui comptent pour le métier. C'est "
+               "pourquoi la section 5 analyse l'erreur par niveau de RUL, et pas seulement en moyenne."),
+          sub("L'usure est visible dans les capteurs"),
+          Table([[sensor_chart("sensor_11", "sensor_11 : pression compresseur HP"),
+                  sensor_chart("sensor_04", "sensor_04 : température turbine BP")]], colWidths=[249, 249],
+                style=[("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]),
+          para("Figure 2. Moyenne par bande de 50 cycles, 100 moteurs d'entraînement (indicateurs Gold).", "MutedX"),
+          para("Les deux courbes montent régulièrement avec l'âge du moteur. La pression `sensor_11` passe de "
+               f"{decimal(KPIS['sensor_11_mean', 'train:001'])} à {decimal(KPIS['sensor_11_mean', 'train:351'])}, et la "
+               f"température `sensor_04` de {decimal(KPIS['sensor_04_mean', 'train:001'], 1)} à "
+               f"{decimal(KPIS['sensor_04_mean', 'train:351'], 1)}. Les variations sont faibles (moins de 2 %) mais très "
+               "régulières : c'est ce signal que le modèle exploite. Attention à la lecture des dernières bandes : seuls "
+               "les moteurs les plus résistants les atteignent."),
           PageBreak()]
 
 story += [section("5. Modélisation et évaluation"),
-          para("Le split est fixé par graine 42 sur les identifiants moteur : 80 moteurs train pour le fit, "
-               "20 autres pour la validation. L'imputation est ajustée sur le fit seulement. Chaque moteur "
-               "de validation fournit trois snapshots causaux à 60 %, 75 % et 90 % de sa trajectoire, soit "
-               "60 points pour le choix du modèle. Les 100 moteurs test officiels n'entrent ni dans ce choix "
-               "ni dans le tuning."),
-          sub("Candidats Spark ML"),
-          table(["Candidat", "Rôle et constat disponible"], [
-              ("B0 - médiane", f"Référence simple ajustée sur les moteurs fit : RMSE {decimal(B0['rmse'])}, MAE {decimal(B0['mae'])}."),
-              ("M1 - LinearRegression", f"Optimisation LBFGS divergente sur les features non standardisées : RMSE {decimal(LR['rmse'], 0)}. Ce n'est pas une référence exploitable."),
-              ("M2 - RandomForestRegressor", f"Technique testée : RMSE {decimal(RF['rmse'])}, MAE {decimal(RF['mae'])}."),
-              ("M3 - GBTRegressor", f"Huit réglages séquentiels ; RMSE de {decimal(GBT[0]['rmse'])} à {decimal(GBT[-1]['rmse'])}. Sélection : profondeur 5, 60 itérations, pas 0,05."),
-          ], [140, 358]),
-          sub("Huit réglages GBT - validation groupée (cycles)"),
-          table(["Prof.", "Itér.", "Pas", "RMSE", "MAE"], [
+          sub("Protocole"),
+          bullet("<b>Séparation par moteur, pas par ligne.</b> 80 moteurs servent à l'ajustement et 20 à la validation (graine 42). Mélanger "
+                 "les lignes mettrait des cycles voisins d'un même moteur des deux côtés : le score serait faussement bon."),
+          bullet("<b>Validation réaliste.</b> Chaque moteur de validation est observé à 60 %, 75 % et 90 % de sa vie, soit 60 points. "
+                 "On reproduit la vraie question : où en est ce moteur, sans connaître la suite ?"),
+          bullet("<b>Test officiel isolé.</b> Les 100 moteurs test ne servent ni au choix, ni au réglage. Ils ont été évalués une "
+                 "seule fois, après le gel du modèle."),
+          bullet("<b>Pipeline unique.</b> `Imputer`, `VectorAssembler` et modèle forment un seul `PipelineModel`. L'imputation est "
+                 "apprise sur l'ajustement seulement, et la même préparation est appliquée en streaming."),
+          sub("Comparaison des techniques (RMSE de validation, en cycles)"),
+          hbar_chart([("Médiane (référence)", float(B0["rmse"])), ("Régression linéaire *", 25.886732759901875),
+                      ("Forêt aléatoire", float(RF["rmse"])), ("GBT, meilleur réglage", float(GBT[0]["rmse"]))],
+                     highlight=("GBT, meilleur réglage",)),
+          Spacer(1, 6),
+          table(["Technique", "Paramètres", "RMSE", "MAE"], [
+              ("Référence : médiane", "105 cycles, apprise sur les 80 moteurs", decimal(B0["rmse"]), decimal(B0["mae"])),
+              ("1. LinearRegression, 25 variables", "`regParam=0.1`", "10 366 296 (échec)", "8 591 059"),
+              ("1 bis. Idem, sans colonnes constantes *", "`regParam=0.1`, 18 variables", "25,89", "22,12"),
+              ("2. RandomForestRegressor", "50 arbres, profondeur 8", decimal(RF["rmse"]), decimal(RF["mae"])),
+              ("3. GBTRegressor", "profondeur 5, 60 itérations, pas 0,05", decimal(GBT[0]["rmse"]), decimal(GBT[0]["mae"])),
+          ], [190, 153, 95, 60]),
+          Spacer(1, 6),
+          para("<b>* Pourquoi la régression linéaire a échoué.</b> Lors de la comparaison initiale, son erreur dépassait dix millions. "
+               "Le journal Spark donne la cause : <i>singular covariance matrix</i>. Les sept colonnes constantes rendent la "
+               "matrice non inversible ; Spark bascule alors sur un solveur itératif (LBFGS), qui diverge. Un diagnostic "
+               "relancé sur le cluster le 17 décembre, avec le même découpage, le confirme : sans ces colonnes, la RMSE tombe "
+               "à 25,89. Le classement ne change pas. Les modèles à base d'arbres, eux, ignorent une colonne constante."),
+          PageBreak(),
+          sub("Réglage du modèle retenu (tuning)"),
+          para("Nous avons choisi le GBT et fait varier trois paramètres : la profondeur des arbres, le nombre d'arbres "
+               "(itérations) et le pas d'apprentissage, soit huit combinaisons."),
+          table(["Profondeur", "Itérations", "Pas", "RMSE validation", "MAE validation"], [
               (json.loads(row["params"])["maxDepth"],
                json.loads(row["params"])["maxIter"],
                decimal(json.loads(row["params"])["stepSize"]),
-               decimal(row["rmse"]), decimal(row["mae"]))
+               ("<b>%s</b> (retenu)" if row is GBT[0] else "%s") % decimal(row["rmse"]), decimal(row["mae"]))
               for row in sorted(GBT, key=lambda item: (
                   json.loads(item["params"])["maxDepth"],
                   json.loads(item["params"])["maxIter"],
                   json.loads(item["params"])["stepSize"],
               ))
-          ], [75, 75, 75, 135, 138]),
-          para(f"La meilleure RMSE exacte est {decimal(GBT[0]['rmse'], 3)} contre "
-               f"{decimal(GBT[1]['rmse'], 3)} pour le second réglage : l'écart est "
-               f"{decimal(float(GBT[1]['rmse']) - float(GBT[0]['rmse']), 3)} cycle. "
-               "La victoire est donc étroite et ne doit pas être surinterprétée."),
-          Spacer(1, 10),
-          table(["Évaluation", "RMSE", "MAE", "Échantillon"], [
-              ("Validation groupée", "22,37", "17,14", "60 snapshots / 20 moteurs"),
-              ("Test officiel terminal", "17,23", "12,77", "100 moteurs test"),
-          ], [140, 82, 82, 194]),
-          Spacer(1, 9),
-          para("Après sélection, le pipeline complet <b>Imputer - VectorAssembler - GBT</b> est refitté "
-               "sur les 100 moteurs train, sauvegardé dans HDFS sous v001, puis rechargé pour vérifier "
-               "qu'il produit une prédiction. Le manifeste contient le hash canonique des 25 features, "
-               "l'algorithme, les paramètres, le plafond, la graine et le hash du train. L'évaluation "
-               "officielle compare les 100 derniers cycles observés aux labels `RUL_FD001.txt` plafonnés ; "
-               "`predictions_test.csv` et `metrics.json` sont dans HDFS et leurs exports sont archivés "
-               "dans `docs/evidence/model_v001/`."),
-          para("<b>Traçabilité.</b> Les onze scores et paramètres sont archivés dans "
-               "`docs/evidence/model_v001/comparison.csv`, exporté par Ayman depuis HDFS ; le tableau "
-               "ci-dessus est construit à partir de ce fichier. La divergence de LR mérite un essai "
-               "futur avec StandardScaler, sans réécrire le modèle v001 déjà gelé."), PageBreak()]
-
-story += [section("6. Streaming, SQL et restitution"),
-          para("L'inférence lit Kafka avec Structured Streaming et vérifie les 33 champs du contrat, "
-               "l'absence de champ additionnel et les timestamps UTC avant transformation. Le modèle "
-               "HDFS est chargé au démarrage après vérification du manifeste. Chaque micro-lot rejette "
-               "les mesures contradictoires pour un même `(run_id, event_id)` ; les replays identiques "
-               "sont dédupliqués. Une prédiction nulle, NaN ou infinie fait échouer le lot plutôt que "
-               "d'inventer un état de santé."),
-          para("Les prédictions sont plafonnées à [0, 125], puis classées CRITICAL si RUL <= 20, "
-               "WARNING si 20 < RUL <= 50 et HEALTHY au-delà. `streaming/postgres_writer.py` écrit "
-               "les 11 colonnes convenues dans `predictions` et réessaie une transaction en échec. "
-               "L'UPSERT sur `(run_id, event_id, model_version)` rend un replay idempotent. Le dashboard "
-               "lit seulement PostgreSQL, rafraîchit toutes les 5 secondes et n'exécute pas de modèle."),
-          sub("Essais de la voie chaude rapportés par Ayman"),
-          table(["Essai", "Constat"], [
-              ("Replay complet", "13 096 événements test scorés, 100 moteurs, 0 rejet sur le run normal ; 12 moteurs critiques et 16 à surveiller dans la vue terminale rapportée."),
-              ("Idempotence", "Replay de deux moteurs avec le même run_id : 80 événements rescorrés, compte SQL inchangé à 13 096."),
-              ("Reprise", "Inférence arrêtée, 126 événements publiés, puis reprise depuis `inference_v1` sans perte rapportée. Archive redémarrée sans relire les anciens offsets."),
-              ("Contrat négatif", "Quatre événements hors contrat injectés : 4 reçus / 4 rejetés par archive et inférence ; Bronze et SQL inchangés."),
-              ("PostgreSQL indisponible", "Dashboard b8c1460 : message d'indisponibilité sans trace d'erreur, retour automatique dans un rafraîchissement après redémarrage de la base."),
-          ], [115, 383]),
-          Spacer(1, 8),
-          para("La latence `predicted_at - published_at` rapportée pour un replay en rafale est p50 18,1 s, "
-               "p95 31,6 s et maximum 31,9 s. Ce n'est pas une mesure en régime permanent. Un conflit "
-               "arrivant dans un micro-lot ultérieur peut encore réécrire la même clé SQL, car la table "
-               "ne stocke pas les mesures ; le contrôle Bronze/Silver le détecte sur l'historique complet."),
-          para("Les journaux d'archive et d'inférence, les exports du modèle et la capture du dashboard "
-               "sont conservés dans `docs/evidence/` ; leur provenance est décrite dans son README."),
+          ], [85, 85, 75, 135, 118]),
+          Spacer(1, 6),
+          para("À profondeur et pas égaux, passer de 30 à 60 arbres améliore toujours le score. Les arbres de profondeur 5 "
+               "font toujours mieux que ceux de profondeur 3. Le gagnant ne devance le second que de "
+               f"{decimal(float(GBT[1]['rmse']) - float(GBT[0]['rmse']), 3)} cycle : sur 60 points, un écart aussi faible ne "
+               "permet pas de conclure. Le choix du GBT est argumenté, celui du pas l'est beaucoup moins."),
+          sub("Résultat sur le test officiel NASA"),
+          table(["Évaluation", "RMSE", "MAE", "Points"], [
+              ("Validation", decimal(GBT[0]["rmse"]), decimal(GBT[0]["mae"]), "60 (20 moteurs, 3 instants)"),
+              ("<b>Test officiel, GBT v001</b>", f"<b>{decimal(TEST_RMSE)}</b>", f"<b>{decimal(TEST_MAE)}</b>", "100 moteurs, dernier cycle observé"),
+              ("Test officiel, médiane", decimal(MEDIAN_RMSE), decimal(mae([(t, 105.0) for t, _ in TEST])), "Les mêmes 100 moteurs"),
+          ], [170, 70, 70, 188]),
+          Spacer(1, 6),
+          para(f"Le modèle divise l'erreur de la référence par {decimal(MEDIAN_RMSE / TEST_RMSE, 1)} et explique "
+               f"{TEST_R2 * 100:.0f} % de la variance (R² de {decimal(TEST_R2)}). L'erreur est de 10 cycles ou moins pour {WITHIN[10]} "
+               f"moteurs sur 100, et de 20 ou moins pour {WITHIN[20]}. Le test donne un meilleur score que la validation, ce qui "
+               "peut surprendre. L'explication la plus probable est la composition des deux échantillons : 67 moteurs test "
+               "sur 100 ont plus de 50 cycles restants, souvent près du plafond, alors que la validation vise la fin de vie."),
+          KeepTogether([scatter_chart(),
+                        para("Figure 3. RUL prédit et RUL réel pour les 100 moteurs du test officiel.", "MutedX")]),
+          PageBreak(),
+          sub("L'erreur est-elle acceptable là où elle compte ?"),
+          table(["RUL réel", "Moteurs", "RMSE", "MAE", "Erreur moyenne signée"], [
+              (label, len(pairs), decimal(rmse(pairs)), decimal(mae(pairs)),
+               ("+" if sum(p - t for t, p in pairs) > 0 else "-")
+               + decimal(abs(sum(p - t for t, p in pairs)) / len(pairs)))
+              for label, pairs in zip(("0 à 20 (critique)", "21 à 50 (à surveiller)", "51 à 125 (sain)"), BY_BAND)
+          ], [150, 70, 70, 70, 138]),
+          Spacer(1, 6),
+          para("L'erreur absolue est la plus faible près de la panne, ce qui est le comportement voulu. Mais l'erreur signée y est "
+               "positive : le modèle est en moyenne un peu <b>optimiste</b> quand le moteur est usé. Pour la maintenance, c'est "
+               "le mauvais côté."),
+          para("En traduisant les RUL en états, on obtient la lecture suivante. La tâche reste une régression ; ce tableau sert "
+               "uniquement à interpréter les alertes."),
+          table(["État réel", "Prédit CRITICAL", "Prédit WARNING", "Prédit HEALTHY", "Total"], [
+              (name, *row, sum(row)) for name, row in zip(("CRITICAL", "WARNING", "HEALTHY"), CONFUSION)
+          ], [110, 105, 105, 105, 73]),
+          Spacer(1, 6),
+          para(f"Sur 16 moteurs réellement critiques, {CONFUSION[0][0]} sont classés CRITICAL et {CONFUSION[0][1]} WARNING : "
+               f"{CONFUSION[0][0] + CONFUSION[0][1]} sur 16 déclenchent donc une alerte. <b>Un seul est manqué</b>, le moteur 41 : "
+               f"RUL réel de 18 cycles, prédit à 62. Sur les {sum(row[0] for row in CONFUSION)} alertes critiques émises, "
+               f"{CONFUSION[0][0]} sont justes. Une réponse simple, en exploitation, serait de relever le seuil critique pour "
+               "échanger quelques fausses alertes contre moins de pannes manquées."),
+          sub("Ce que le modèle utilise"),
+          hbar_chart([(name, value * 100) for name, value in IMPORTANCES[:8]], label_width=100, places=1),
+          para("Figure 4. Importance des huit premières variables du modèle v001, en % du total (lue dans le modèle sauvegardé).", "MutedX"),
+          para("`sensor_11`, la pression en sortie du compresseur haute pression, pèse 39 % à lui seul. C'est cohérent avec le "
+               "mode de panne simulé dans FD001, la dégradation de ce compresseur. L'âge (`cycle`) vient ensuite avec 21 %. "
+               "Les sept colonnes constantes ont une importance nulle."),
+          sub("Version sauvegardée"),
+          para("Le meilleur réglage est réentraîné sur les 100 moteurs d'entraînement, puis enregistré dans "
+               "`/smartpredict/models/rul_pipeline/v001/`. Un manifeste JSON l'accompagne : algorithme, paramètres, graine, "
+               "empreinte du fichier d'entraînement et empreinte de la liste des 25 variables. Une version publiée n'est jamais "
+               "écrasée."),
           PageBreak()]
 
-story += [section("7. Vérification, limites et reprise"),
-          table(["Niveau de preuve", "Vérification"], [
-              ("Reda, local", "Hashes et structure FD001 vérifiés ; après fusion #8 : 82 tests réussis, 30 tests Spark ignorés faute d'environnement local ; `docker compose config --quiet` valide."),
-              ("Ayman, cluster", "D'après `docs/runtime-lock.md` et `docs/evidence/` : deux workers, deux DataNodes, réplication 2 ; 112 tests réussis / 0 ignoré dans l'image Spark ; essais froid, chaud, reprise et interface."),
-              ("Preuves à joindre", "Validation du sujet par l'enseignante et vidéo enregistrée avec lien Google Drive."),
-          ], [130, 368]),
-          Spacer(1, 12),
-          sub("Difficultés et corrections constatées"),
-          bullet("Le healthcheck Spark master échouait sous `/bin/sh` et a été corrigé avec Bash et le hostname du master."),
-          bullet("Les deux streaming jobs se disputaient initialement les workers ; la configuration finale prévoit deux cores et 1 Gio par worker, avec exécuteurs à 450 Mio."),
-          bullet("L'écriture des métadonnées HDFS a nécessité des octets compatibles Py4J ; les sorties partielles d'un essai échoué ont été conservées hors du chemin v001."),
-          bullet("Le parseur Spark a été renforcé après revue : clés JSON exactes, labels même nuls refusés, fuseau UTC contrôlé avant conversion."),
-          bullet("Le sink refuse maintenant les conflits de mesures dans un micro-lot et les prédictions infinies ; les checkpoints restent la source de reprise."),
-          sub("Risques résiduels"),
-          para("Le test officiel porte sur FD001 simulé et 100 observations terminales ; on ne peut pas "
-               "en déduire une performance en exploitation réelle. La régression linéaire non normalisée "
-               "a divergé. Le contrôle des conflits dans l'inférence est limité au micro-lot ; les "
-               "contradictions entre lots sont détectées dans Bronze/Silver. Les statistiques de latence "
-               "proviennent d'un replay rapide. La RAM libre est descendue à 0,27 Gio durant un premier "
-               "job sur le PC d'Ayman, sans OOM rapporté, ce qui montre une marge faible. Aucune charge "
-               "lourde n'a été relancée sur le PC de Reda sous son seuil de RAM."),
+story += [section("6. Streaming et restitution"),
+          para("Deux requêtes Structured Streaming lisent le même topic, chacune avec son propre checkpoint. Elles sont "
+               "indépendantes : arrêter l'une n'affecte pas l'autre."),
+          table(["", "Voie froide : archive_v1", "Voie chaude : inference_v1"], [
+              ("Destination", "Parquet dans HDFS (Bronze)", "PostgreSQL, table `predictions`"),
+              ("Déclenchement", "Toutes les 10 s, 5 000 événements au plus", "Toutes les 5 s, 2 000 événements au plus"),
+              ("Premier démarrage", "`earliest` : tout l'historique du topic", "`latest` : nouveaux événements seulement"),
+              ("Garantie", "Exactement une fois, par le checkpoint et le sink fichier", "Au moins une fois + UPSERT : pas de doublon en base"),
+          ], [90, 204, 204]),
+          sub("Une prédiction, étape par étape"),
+          bullet("<b>Au démarrage</b>, le job lit le manifeste, compare l'empreinte des 25 variables à celle du contrat, puis charge le "
+                 "`PipelineModel` une seule fois. En cas d'écart, il s'arrête avec un message clair."),
+          bullet("<b>Validation</b> : chaque message est converti en colonnes et vérifié ; les rejets sont comptés."),
+          bullet("<b>Prédiction</b> : `model.transform()` s'exécute sur les workers. Le résultat est ramené entre 0 et 125, puis traduit en état."),
+          bullet("<b>Écriture</b> : `foreachBatch` écrit chaque partition dans une transaction, avec `ON CONFLICT (run_id, event_id, "
+                 "model_version) DO UPDATE`. Si la base est indisponible, le micro-lot échoue et Spark le rejoue."),
+          sub("Délai observé"),
+          table(["Scénario", "Médiane", "95e centile", "Maximum"], [
+              ("Flux régulier : 100 moteurs, 2 cycles/s (17 décembre)", "4,2 s", "6,4 s", "9,2 s"),
+              ("Rafale : 13 096 événements d'un coup (21 novembre)", "18,1 s", "31,6 s", "31,9 s"),
+          ], [275, 70, 80, 73]),
+          Spacer(1, 6),
+          para("Le délai va de la publication dans Kafka au calcul de la prédiction. En régime régulier, il correspond surtout à "
+               "l'attente du prochain déclenchement, toutes les 5 secondes. En rafale, les événements font la queue, car un "
+               "micro-lot en prend 2 000 au plus. Pour un moteur dont un cycle est un vol, quelques secondes sont sans effet."),
+          PageBreak(),
+          sub("Vérification de la reprise"),
+          table(["Essai", "Action", "Constat"], [
+              ("Arrêt de l'inférence", "Job arrêté, 126 événements publiés, job relancé", "126 prédictions après reprise : aucune perte"),
+              ("Rejeu du même run", "80 événements renvoyés avec le même `run_id`", "Toujours 13 096 lignes : aucun doublon"),
+              ("Redémarrage de l'archive", "Relance sur le checkpoint existant", "Les 20 837 anciens événements ne sont pas relus"),
+              ("Base arrêtée", "PostgreSQL arrêté puis relancé", "Message clair sur le tableau de bord, retour automatique"),
+              ("Cluster arrêté plus de 3 semaines", "Relance complète le 17 décembre", "Reprise au micro-lot 13, données intactes ; les mêmes 13 096 mesures redonnent exactement les mêmes prédictions"),
+              ("Messages invalides", "Champ en trop, label vide, fuseau non UTC (4 cas)", "4 reçus, 4 rejetés dans chaque job"),
+          ], [120, 180, 198]),
+          Spacer(1, 6),
+          para("Le long arrêt illustre l'intérêt de la voie froide : Kafka avait supprimé ses messages au bout de 7 jours, comme "
+               "prévu, mais l'historique complet était toujours dans HDFS. Deux scénarios n'ont pas été testés en conditions "
+               "réelles : l'arrêt de Kafka, et celui de PostgreSQL <i>pendant</i> une écriture de l'inférence. La logique de "
+               "reprise de cette écriture est couverte par des tests unitaires."),
+          sub("Tableau de bord"),
+          figure("dashboard_2026-12-17.jpg", 285, "Figure 5. Tableau de bord après le flux du 17 décembre : 100 moteurs suivis, 12 critiques, "
+                 "16 à surveiller. Le moteur 49 est sélectionné : son RUL estimé chute nettement en fin de trajectoire."),
           PageBreak()]
 
-story += [section("8. Contributions et livrables"),
-          para("La fiche enseignante prévoit quatre étudiants ; l'historique Git fourni identifie deux "
-               "personnes. Le rapport documente leurs travaux sans inventer deux autres contributions. "
-               "Les revues croisées montrent la collaboration et les limites de chaque preuve."),
-          table(["Membre", "Développements, vérifications et documentation"], [
-              ("Mohammed Reda Zelmati (@MohammedRedaZelmati)", "Contrats de données et features ; vérification locale des fichiers FD001 ; schéma SQL ; Silver, KPI et publication ; entraînement/évaluation Spark ML ; dashboard ; tests de contrats ; revues des PR #6 à #8 ; documentation d'intégration et ce rapport. PR #1 à #5."),
-              ("Ayman El Baida (@Aymannel04)", "Cluster Docker, versions et bootstrap ; Kafka, producteur, archive HDFS ; inférence Structured Streaming et sink PostgreSQL ; tests streaming ; exécution distribuée et rapport des métriques ; runbook/runtime-lock ; revues des PR #1 à #5. PR #6 à #8."),
-          ], [150, 348]),
-          Spacer(1, 12),
-          sub("État de remise"),
-          bullet("Code et contrats fusionnés dans `main` ; README reproductible, matrice de validation et conducteur vidéo dans la branche d'intégration, en attente de revue commune."),
-          bullet("Le PDF est limité à moins de 20 pages ; son générateur `rapport/build_report.py` reste modifiable et les chiffres sont liés aux preuves citées."),
-          bullet("Les exports du modèle, les journaux et la capture d'interface sont archivés dans `docs/evidence/`, avec provenance par fichier."),
-          bullet("La vidéo enregistrée d'environ 10 minutes et son lien Google Drive restent à produire sur la machine qui exécute la démonstration réelle."),
-          sub("Références et traçabilité"),
-          para("[1] Fiche enseignante 'Pipeline Big Data de bout en bout', version 2026, fournie dans "
-               "l'archive locale du projet. [2] `docs/architecture_smartpredict.tex` et "
-               "`docs/guides/00_CONTRATS_COMMUNS.md`. [3] `docs/data-card.md` pour la provenance et les "
-               "hashes FD001. [4] `docs/runtime-lock.md` et `docs/validation-matrix.md` pour les essais "
-               "attribués. [5] `docs/evidence/README.md` et exports du run distribué. [6] Revues GitHub "
-               "du dépôt PredictMaint, PR #1 à #9, 21-22 novembre 2026. [7] Miroir PHM Society de la "
-               "collection NASA : https://data.phmsociety.org/nasa/."),
-          Spacer(1, 12),
-          para("<b>Conclusion.</b> Le pipeline démontre la continuité Kafka - HDFS - Spark SQL/ML - "
-               "PostgreSQL - Streamlit, avec reprise par checkpoint et contrat de features vérifié. "
-               "La remise finale dépend encore de la validation du sujet, de la revue commune du "
-               "présent lot et de l'enregistrement de la vidéo demandée.")]
+story += [section("7. Bilan : difficultés, solutions et limites"),
+          table(["Difficulté rencontrée", "Solution"], [
+              ("Le contrôle de santé du master Spark échouait toujours", "L'image utilise `dash`, qui ne connaît pas `/dev/tcp` : contrôle réécrit avec `bash` et le nom d'hôte du master"),
+              ("L'archive et l'inférence ne tournaient pas ensemble : la première prenait tous les cœurs", "2 cœurs par worker et exécuteurs de 450 Mo, le minimum accepté par Spark"),
+              ("L'enregistrement des métadonnées du modèle échouait après l'entraînement", "Conversion des données en `bytearray` pour l'API Hadoop"),
+              ("Des champs interdits passaient inaperçus, car `from_json` ignore les clés inconnues", "Comparaison de la liste exacte des clés du message brut"),
+              ("Une prédiction infinie aurait été ramenée à 125, donc affichée comme saine", "Toute valeur non finie fait échouer le micro-lot"),
+              ("Les tests Spark étaient ignorés, même dans le conteneur", "Chemins PySpark corrigés : 112 tests réussis, 0 ignoré"),
+              ("La régression linéaire divergeait", "Cause identifiée : sept colonnes constantes (section 5)"),
+          ], [235, 263]),
+          sub("Limites"),
+          bullet("<b>Données simulées</b>, une seule condition de vol et un seul mode de panne : le score ne se transpose pas à un vrai moteur."),
+          bullet("<b>Chaque cycle est prédit isolément.</b> Le modèle ne voit pas la tendance récente des capteurs."),
+          bullet("<b>Validation réduite</b> à 60 points : elle départage mal des réglages proches."),
+          bullet("<b>Cluster simulé</b> sur un seul PC, avec un seul broker Kafka : la panne de la machine arrête tout."),
+          bullet("<b>Conflits entre micro-lots</b> : deux mesures contradictoires d'un même événement sont détectées dans un même lot et "
+                 "dans Silver, mais pas d'un lot d'inférence à l'autre."),
+          sub("Améliorations possibles"),
+          bullet("Ajouter des moyennes glissantes par moteur, calculées de la même façon en batch et en streaming."),
+          bullet("Retirer les colonnes constantes et passer à une validation croisée par moteur."),
+          bullet("Pénaliser davantage les erreurs optimistes, plus dangereuses pour la sécurité."),
+          bullet("Passer à trois brokers Kafka et traiter les autres sous-ensembles C-MAPSS (FD002 à FD004)."),
+          PageBreak()]
+
+story += [section("8. Contributions individuelles"),
+          para("La fiche prévoit quatre étudiants ; ce projet a été réalisé à deux. Chacun a développé ses lots sur ses propres "
+               "branches, et chaque <i>pull request</i> a été relue par l'autre avant fusion."),
+          table(["Domaine", "Mohammed Reda Zelmati", "Ayman El Baida"], [
+              ("Données et contrats", "Contrat de l'événement et des 25 variables ; contrôle des fichiers NASA ; fiche de données", "Lecteur strict des fichiers ; application du contrat dans le producteur et dans Spark"),
+              ("Infrastructure", "Schéma et requêtes PostgreSQL", "Docker Compose, images, Kafka, HDFS, Spark, initialisation, réglage des ressources"),
+              ("Ingestion et voie froide", "Silver, contrôles de qualité, indicateurs Spark SQL, publication en base", "Producteur Kafka, scripts de replay, archive Bronze"),
+              ("Machine learning", "Découpage, candidats, tuning, sauvegarde du modèle et évaluation", "Exécution sur le cluster, diagnostic de la régression linéaire, analyse des erreurs et des importances"),
+              ("Voie chaude", "Requêtes SQL de lecture", "Job d'inférence, contrôle du manifeste, écriture idempotente, reprise"),
+              ("Restitution", "Tableau de bord Streamlit", "Conteneur du tableau de bord, essais de coupure de la base"),
+              ("Tests", "Contrat d'événement, cible RUL, découpage ML", "Producteur, parseur, écriture, essais complets sur le cluster"),
+              ("Documentation", "README, matrice de validation, première version du rapport", "Runbook, versions, preuves d'exécution, version finale du rapport"),
+              ("Livrables GitHub", "PR #1 à #5 ; relecture des PR #6 à #8", "PR #6 à #8 ; relecture des PR #1 à #5"),
+          ], [98, 200, 200]),
+          Spacer(1, 6),
+          para("<b>Tâches communes.</b> Définition du contrat d'événement et des tables SQL, branche d'intégration, relectures "
+               "croisées et préparation de la démonstration. Le cluster complet a été exécuté sur le PC d'Ayman ; le PC de Reda "
+               "manquait de mémoire et a servi aux vérifications locales."),
+          sub("Conclusion"),
+          para("SmartPredict relie un flux Kafka, une archive HDFS, un modèle Spark ML, une base PostgreSQL et un tableau de bord sur "
+               f"un cluster distribué. Le modèle prédit la durée de vie restante avec une erreur moyenne de {decimal(TEST_MAE)} cycles sur le "
+               "test officiel, et 15 des 16 moteurs critiques déclenchent une alerte. Le système reprend après un arrêt sans perte "
+               "ni doublon. Le projet nous a surtout appris que la fiabilité vient des contrats entre composants, des checkpoints "
+               "et des écritures idempotentes autant que du modèle lui-même."),
+          sub("Références"),
+          para("[1] Pr. El Ghali Btihal, <i>Fiche de projet : Pipeline Big Data de bout en bout</i>, version 2026. "
+               "[2] A. Saxena, K. Goebel, D. Simon, N. Eklund, <i>Damage Propagation Modeling for Aircraft Engine "
+               "Run-to-Failure Simulation</i>, PHM 2008. [3] NASA Prognostics Data Repository, miroir PHM Society : "
+               "https://data.phmsociety.org/nasa/. [4] Dépôt du projet : "
+               "https://github.com/MohammedRedaZelmati/PredictMaint ; exports et journaux dans `docs/evidence/`.", "SmallX")]
 
 
 def main():
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     doc = SimpleDocTemplate(
         str(OUTPUT), pagesize=A4, leftMargin=48, rightMargin=48,
-        topMargin=53, bottomMargin=52, title="SmartPredict - Rapport d'intégration FD001",
-        author="Reda et Ayman (contributions attribuées)",
+        topMargin=53, bottomMargin=52, title="SmartPredict - Pipeline Big Data de bout en bout",
+        author="Mohammed Reda Zelmati, Ayman El Baida",
     )
     doc.build(story, onFirstPage=page_decoration, onLaterPages=page_decoration)
     print(OUTPUT)

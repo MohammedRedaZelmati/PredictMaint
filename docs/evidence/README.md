@@ -18,3 +18,12 @@ Commands and context are in `docs/runtime-lock.md`.
 
 Values are SYNTHETIC only in `contract_negative_events.txt`; everything else comes from the NASA FD001
 run. No `.env` value or password appears in these files.
+
+## Run du 17 décembre 2026
+
+| Fichier | Contenu |
+| --- | --- |
+| `live_run_2026-12-17.md` | Reprise après 3 semaines d'arrêt, replay régulier, latence, diagnostic de la régression linéaire |
+| `dashboard_2026-12-17.jpg`, `spark_master_2026-12-17.jpg` | Captures du tableau de bord (moteur 49) et du master Spark |
+| `model_v001/feature_importances.csv` | Importances lues dans le `PipelineModel` v001 |
+| `scripts/` | Scripts de lecture seule qui ont produit le diagnostic et les importances |
