@@ -402,10 +402,10 @@ def correlation_chart():
     """Pearson correlation of each variable with the capped RUL, strongest first."""
     rows = sorted(EDA_CORR.items(), key=lambda item: item[1])
     step = 11.5
-    d = Drawing(245, step * len(rows) + 34)
+    d = Drawing(245, step * len(rows) + 44)
     left, plot = 70, 160
     center = left + plot / 2
-    top = step * len(rows) + 6
+    top = step * len(rows) + 16
     for tick in (-1.0, -0.5, 0.0, 0.5, 1.0):
         x = center + tick * plot / 2
         d.add(Line(x, 12, x, top, strokeColor=colors.HexColor("#E1E9F0") if tick else MUTED, strokeWidth=0.6))
@@ -423,8 +423,8 @@ def heatmap_chart():
     """Pearson matrix between the 18 varying variables."""
     cell = 11.5
     count = len(EDA_VARIABLES)
-    d = Drawing(245, cell * count + 34)
-    left, top = 22, cell * count + 14
+    d = Drawing(245, cell * count + 44)
+    left, top = 22, cell * count + 24
     for row, a in enumerate(EDA_VARIABLES):
         axis_text(d, left - 3, top - cell * (row + 1) + 3, short_name(a), "end", 5.2, color=NAVY)
         axis_text(d, left + cell * row + cell / 2, top + 3, short_name(a), size=5.2, color=NAVY)
@@ -433,7 +433,7 @@ def heatmap_chart():
             d.add(Rect(left + cell * column, top - cell * (row + 1), cell, cell,
                        fillColor=mix(RED if value > 0 else BLUE, abs(value)),
                        strokeColor=colors.white, strokeWidth=0.4))
-    axis_text(d, 0, top + 18, "Corrélation entre variables", "start", 8, True, NAVY)
+    axis_text(d, 0, top + 12, "Corrélation entre variables", "start", 8, True, NAVY)
     return d
 
 
