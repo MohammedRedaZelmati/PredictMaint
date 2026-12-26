@@ -70,7 +70,7 @@ def evaluate_official(spark, bronze):
     if existing.get("test_rmse") is not None:
         raise ValueError("Official test was already evaluated for v001")
     existing.update({"test_rmse": metrics["rmse"], "test_mae": metrics["mae"],
-                     "test_terminal_engines": 100})
+                     "test_r2": metrics["r2"], "test_terminal_engines": 100})
     rows = predicted.select("engine_id", "cycle", "official_rul", "target_rul",
                             "prediction", "predicted_rul_cycles").orderBy("engine_id").collect()
     buffer = io.StringIO()
@@ -99,7 +99,8 @@ def main():
     if args.stage_reference:
         stage_official_rul(spark, args.stage_reference)
     metrics = evaluate_official(spark, spark.read.parquet(args.bronze_uri))
-    print(f"Official FD001 terminal test RMSE={metrics['rmse']:.4f} MAE={metrics['mae']:.4f}")
+    print(f"Official FD001 terminal test RMSE={metrics['rmse']:.4f} MAE={metrics['mae']:.4f} "
+          f"R2={metrics['r2']:.4f}")
     spark.stop()
 
 

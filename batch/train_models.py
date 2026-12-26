@@ -87,6 +87,7 @@ def evaluate_predictions(predictions):
     return {
         "rmse": evaluator.setMetricName("rmse").evaluate(predictions),
         "mae": evaluator.setMetricName("mae").evaluate(predictions),
+        "r2": evaluator.setMetricName("r2").evaluate(predictions),
     }
 
 
@@ -120,7 +121,8 @@ def train_and_export(spark, silver, version):
     median = fit.agg(F.percentile_approx("target_rul", 0.5, 10000).alias("median")).first()["median"]
     baseline = evaluate_predictions(snapshots.withColumn("prediction", F.lit(float(median))))
     comparison = [{"candidate": "B0", "algorithm": "Median", "params": json.dumps({"median": median}),
-                   "rmse": baseline["rmse"], "mae": baseline["mae"], "fit_seconds": 0.0}]
+                   "rmse": baseline["rmse"], "mae": baseline["mae"], "r2": baseline["r2"],
+                   "fit_seconds": 0.0}]
 
     candidates = [
         ("M1", "LinearRegression", {"regParam": 0.1}),
@@ -148,7 +150,8 @@ def train_and_export(spark, silver, version):
         elapsed = time.monotonic() - start
         record = {"candidate": candidate, "algorithm": algorithm,
                   "params": json.dumps(params, sort_keys=True),
-                  "rmse": metrics["rmse"], "mae": metrics["mae"], "fit_seconds": elapsed}
+                  "rmse": metrics["rmse"], "mae": metrics["mae"], "r2": metrics["r2"],
+                  "fit_seconds": elapsed}
         comparison.append(record)
         print(f"{candidate} {algorithm} {params}: {metrics} in {elapsed:.1f}s", flush=True)
         if best is None or record["rmse"] < best["rmse"]:
@@ -177,7 +180,8 @@ def train_and_export(spark, silver, version):
         "train_dataset_sha256": TRAIN_DATASET_SHA256,
     }
     metrics = {"validation_snapshots": 60, "validation_rmse": best["rmse"],
-               "validation_mae": best["mae"], "test_rmse": None, "test_mae": None}
+               "validation_mae": best["mae"], "validation_r2": best["r2"],
+               "test_rmse": None, "test_mae": None, "test_r2": None}
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=list(comparison[0]))
     writer.writeheader()

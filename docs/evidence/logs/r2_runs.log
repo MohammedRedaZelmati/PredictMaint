@@ -1,0 +1,17 @@
+# docs/evidence/scripts/r2_validation.py (validation, 60 snapshots) puis r2_official_evaluation.py (test officiel), cluster du 2026-12-26
+MASTER spark://spark-master:7077
+RES|B0|Median|{"median": 105.0}|62.228879|57.200000|-4.992685
+RES|M1|LinearRegression|{"features": 25, "regParam": 0.1}|10366295.605118|8591058.608496|-166297111141.202087
+RES|M1bis|LinearRegression|{"features": 18, "regParam": 0.1}|25.886733|22.120284|-0.037032
+RES|M2|RandomForestRegressor|{"maxDepth": 8, "numTrees": 50}|23.335531|18.215732|0.157300
+RES|M3|GBTRegressor|{"maxDepth": 3, "maxIter": 30, "stepSize": 0.05}|24.451966|19.609389|0.074737
+RES|M3|GBTRegressor|{"maxDepth": 3, "maxIter": 30, "stepSize": 0.1}|23.484647|18.471519|0.146496
+RES|M3|GBTRegressor|{"maxDepth": 3, "maxIter": 60, "stepSize": 0.05}|23.461852|18.226892|0.148152
+RES|M3|GBTRegressor|{"maxDepth": 3, "maxIter": 60, "stepSize": 0.1}|22.644261|17.440530|0.206487
+RES|M3|GBTRegressor|{"maxDepth": 5, "maxIter": 30, "stepSize": 0.05}|23.516167|17.970649|0.144203
+RES|M3|GBTRegressor|{"maxDepth": 5, "maxIter": 30, "stepSize": 0.1}|22.765022|17.341033|0.198001
+RES|M3|GBTRegressor|{"maxDepth": 5, "maxIter": 60, "stepSize": 0.05}|22.368959|17.141043|0.225665
+RES|M3|GBTRegressor|{"maxDepth": 5, "maxIter": 60, "stepSize": 0.1}|22.387256|17.192071|0.224397
+ENGINES 100
+TEST|GBT v001|rmse=17.2299|mae=12.7714|r2=0.8151
+TEST|Median 105|rmse=50.3902|mae=38.7300|r2=-0.5812
