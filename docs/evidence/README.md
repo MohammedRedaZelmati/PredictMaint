@@ -27,3 +27,18 @@ run. No `.env` value or password appears in these files.
 | `dashboard_2026-12-17.jpg`, `spark_master_2026-12-17.jpg` | Captures du tableau de bord (moteur 49) et du master Spark |
 | `model_v001/feature_importances.csv` | Importances lues dans le `PipelineModel` v001 |
 | `scripts/` | Scripts de lecture seule qui ont produit le diagnostic et les importances |
+
+## Run du 26 décembre 2026 : EDA et R²
+
+Cluster redémarré sur les mêmes volumes ; `spark-archive` et `spark-inference` arrêtés pendant les jobs batch (cœurs libérés), puis laissés arrêtés. Aucun modèle réentraîné, `v001` et son registre sont inchangés.
+
+| Fichier | Contenu |
+| --- | --- |
+| `eda/describe.csv` | Statistiques par division (`train`, `test`) et par variable : effectif, moyenne, écart type, min, quartiles, max, valeurs manquantes, valeurs hors IQR |
+| `eda/corr_rul.csv`, `eda/corr_matrix.csv` | Corrélation de Pearson de chaque variable avec le RUL plafonné ; matrice entre les 18 variables non constantes (format long) |
+| `eda/lifetimes.csv`, `eda/rul_histogram.csv`, `eda/sensor_by_rul.csv` | Durée observée par moteur, répartition du RUL par classe de 10 cycles (dont les lignes au plafond), moyenne et déciles de chaque capteur par classe de RUL |
+| `logs/eda_run.log` | Sortie du job `batch/eda.py` (6 résultats écrits sous `hdfs:///smartpredict/gold/eda/`) |
+| `model_v001/comparison_r2.csv` | RMSE, MAE et R² des 11 candidats de `comparison.csv` plus la variante 1 bis, mêmes 60 points de validation ; RMSE et MAE identiques à `comparison.csv` |
+| `logs/r2_runs.log` | Sorties de `scripts/r2_validation.py` (validation) et `scripts/r2_official_evaluation.py` (test officiel, R² = 0,8151, lu dans `predictions_test.csv`) |
+
+`batch/train_models.py` et `batch/evaluate.py` calculent désormais aussi le R² (`validation_r2`, `test_r2` dans `metrics.json`) ; le modèle gelé `v001` a été évalué avant ce changement, d'où ces deux scripts de lecture seule.

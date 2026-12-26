@@ -64,6 +64,22 @@ def mae(pairs):
     return sum(abs(p - t) for t, p in pairs) / len(pairs)
 
 
+COMPARISON_R2 = read_csv(EVIDENCE / "model_v001" / "comparison_r2.csv")  # RMSE, MAE and R2, same 60 snapshots
+EDA = EVIDENCE / "eda"
+
+
+def r2_of(candidate, **params):
+    """R2 of one validation candidate, found by its id and, for GBT, by its parameters."""
+    for row in COMPARISON_R2:
+        if row["candidate"] == candidate and all(
+                json.loads(row["params"]).get(key) == value for key, value in params.items()):
+            return float(row["r2"])
+    raise KeyError((candidate, params))
+
+
+VALIDATION_STD = math.sqrt(float(GBT[0]["rmse"]) ** 2 / (1 - r2_of("M3", maxDepth=5, maxIter=60, stepSize=0.05)))
+
+
 def band(rul):
     return 0 if rul <= 20 else 1 if rul <= 50 else 2
 
@@ -72,6 +88,8 @@ TEST_RMSE, TEST_MAE = rmse(TEST), mae(TEST)
 TEST_MEAN = sum(t for t, _ in TEST) / len(TEST)
 TEST_R2 = 1 - sum((p - t) ** 2 for t, p in TEST) / sum((t - TEST_MEAN) ** 2 for t, _ in TEST)
 MEDIAN_RMSE = rmse([(t, 105.0) for t, _ in TEST])  # B0 applied to the same 100 engines
+TEST_STD = math.sqrt(sum((t - TEST_MEAN) ** 2 for t, _ in TEST) / len(TEST))
+TEST_R2_MEDIAN = 1 - sum((105.0 - t) ** 2 for t, _ in TEST) / sum((t - TEST_MEAN) ** 2 for t, _ in TEST)
 BY_BAND = [[pair for pair in TEST if band(pair[0]) == index] for index in range(3)]
 CONFUSION = [[sum(band(p) == column for _, p in BY_BAND[line]) for column in range(3)]
              for line in range(3)]
@@ -306,6 +324,119 @@ def sensor_chart(sensor, title):
     return d
 
 
+# --- Exploratory data analysis: every number below is read from the CSV files written by batch/eda.py ---
+EDA_DESCRIBE = {(row["split"], row["variable"]): row for row in read_csv(EDA / "describe.csv")}
+EDA_CORR = {row["variable"]: float(row["pearson_rul"]) for row in read_csv(EDA / "corr_rul.csv")
+            if row["pearson_rul"] != ""}
+EDA_MATRIX = {(row["variable_a"], row["variable_b"]): float(row["pearson"])
+              for row in read_csv(EDA / "corr_matrix.csv")}
+EDA_VARIABLES = list(dict.fromkeys(a for a, _ in EDA_MATRIX))
+EDA_CONSTANT = [name for (split, name), row in EDA_DESCRIBE.items()
+                if split == "train" and float(row["std"]) == 0.0]
+EDA_LIFETIMES = [(row["split"], int(row["cycles"])) for row in read_csv(EDA / "lifetimes.csv")]
+EDA_RUL_BINS = [(int(row["rul_bin"]), int(row["cycles"])) for row in read_csv(EDA / "rul_histogram.csv")]
+EDA_PAIRS = {(a, b): value for (a, b), value in EDA_MATRIX.items() if a < b}
+EDA_TRAIN_ROWS = int(EDA_DESCRIBE["train", "cycle"]["count"])
+
+
+def number(value):
+    """French decimal comma with enough digits for tiny settings and large cycle counts alike."""
+    value = float(value)
+    places = 1 if abs(value) >= 100 else 2 if abs(value) >= 1 else 4
+    return "0" if round(value, places) == 0 else decimal(value, places)
+
+
+def mix(color, amount):
+    """White mixed with `color`: amount 0 is white, 1 is the full color."""
+    return colors.Color(1 - (1 - color.red) * amount, 1 - (1 - color.green) * amount,
+                        1 - (1 - color.blue) * amount)
+
+
+def short_name(name):
+    return {"cycle": "cyc", "op_setting_1": "op1", "op_setting_2": "op2"}.get(name, "s" + name[-2:])
+
+
+def column_chart(title, categories, series, *, width=245, label_every=1, top_labels=False):
+    """Vertical bars; `series` is a list of (legend, color, values) drawn side by side per category."""
+    d = Drawing(width, 150)
+    left, bottom, size_x, size_y = 30, 30, width - 38, 90
+    maximum = max(max(values) for _, _, values in series)
+    for fraction in (0.0, 0.5, 1.0):
+        y = bottom + fraction * size_y
+        d.add(Line(left, y, left + size_x, y, strokeColor=colors.HexColor("#E1E9F0"), strokeWidth=0.6))
+        axis_text(d, left - 4, y - 2.5, f"{maximum * fraction:,.0f}".replace(",", " "), "end", 6.5)
+    slot = size_x / len(categories)
+    bar = slot * 0.8 / len(series)
+    for index, label in enumerate(categories):
+        for rank, (_, color, values) in enumerate(series):
+            height = values[index] / maximum * size_y
+            d.add(Rect(left + index * slot + slot * 0.1 + rank * bar, bottom, bar, height,
+                       fillColor=color, strokeColor=None))
+            if top_labels and values[index] == maximum:
+                axis_text(d, left + index * slot + slot / 2, bottom + height + 3,
+                          f"{values[index]:,}".replace(",", " "), size=6.5, bold=True, color=NAVY)
+        if index % label_every == 0:
+            axis_text(d, left + index * slot + slot / 2, bottom - 9, str(label), size=6.5)
+    axis_text(d, left, 140, title, "start", 8, True, NAVY)
+    for rank, (legend, color, _) in enumerate(series if len(series) > 1 else []):
+        d.add(Rect(left + 4 + rank * 70, 124, 7, 7, fillColor=color, strokeColor=None))
+        axis_text(d, left + 14 + rank * 70, 125, legend, "start", 7, color=NAVY)
+    return d
+
+
+def lifetime_chart():
+    edges = list(range(25, 376, 25))
+    counts = {split: [sum(lo <= cycles < lo + 25 for s, cycles in EDA_LIFETIMES if s == split)
+                      for lo in edges] for split in ("train", "test")}
+    return column_chart("Durée observée par moteur (cycles)", [lo if lo % 50 == 0 else "" for lo in edges],
+                        [("train", BLUE, counts["train"]), ("test", TEAL, counts["test"])])
+
+
+def rul_chart():
+    return column_chart("RUL de chaque ligne d'entraînement", [lo for lo, _ in EDA_RUL_BINS],
+                        [("lignes", BLUE, [count for _, count in EDA_RUL_BINS])],
+                        label_every=2, top_labels=True)
+
+
+def correlation_chart():
+    """Pearson correlation of each variable with the capped RUL, strongest first."""
+    rows = sorted(EDA_CORR.items(), key=lambda item: item[1])
+    step = 11.5
+    d = Drawing(245, step * len(rows) + 34)
+    left, plot = 70, 160
+    center = left + plot / 2
+    top = step * len(rows) + 6
+    for tick in (-1.0, -0.5, 0.0, 0.5, 1.0):
+        x = center + tick * plot / 2
+        d.add(Line(x, 12, x, top, strokeColor=colors.HexColor("#E1E9F0") if tick else MUTED, strokeWidth=0.6))
+        axis_text(d, x, 3, decimal(tick, 1) if tick else "0", size=6.5)
+    for index, (name, value) in enumerate(rows):
+        y = top - step * (index + 1)
+        axis_text(d, left - 5, y + 2, name, "end", 6.8, color=NAVY)
+        x0, x1 = sorted((center, center + value * plot / 2))
+        d.add(Rect(x0, y, x1 - x0, step - 3, strokeColor=None, fillColor=RED if value > 0 else BLUE))
+    axis_text(d, 0, top + 18, "Corrélation avec le RUL", "start", 8, True, NAVY)
+    return d
+
+
+def heatmap_chart():
+    """Pearson matrix between the 18 varying variables."""
+    cell = 11.5
+    count = len(EDA_VARIABLES)
+    d = Drawing(245, cell * count + 34)
+    left, top = 22, cell * count + 14
+    for row, a in enumerate(EDA_VARIABLES):
+        axis_text(d, left - 3, top - cell * (row + 1) + 3, short_name(a), "end", 5.2, color=NAVY)
+        axis_text(d, left + cell * row + cell / 2, top + 3, short_name(a), size=5.2, color=NAVY)
+        for column, b in enumerate(EDA_VARIABLES):
+            value = EDA_MATRIX[a, b]
+            d.add(Rect(left + cell * column, top - cell * (row + 1), cell, cell,
+                       fillColor=mix(RED if value > 0 else BLUE, abs(value)),
+                       strokeColor=colors.white, strokeWidth=0.4))
+    axis_text(d, 0, top + 18, "Corrélation entre variables", "start", 8, True, NAVY)
+    return d
+
+
 def figure(file_name, width, caption):
     path = EVIDENCE / file_name
     pixel_width, pixel_height = ImageReader(str(path)).getSize()
@@ -365,7 +496,8 @@ story += [section("1. Objectif et réponse à la fiche de projet"),
               ("Source Kafka pour Structured Streaming", "Topic `engine.measurements.v1`, 3 partitions ; producteur Python qui rejoue les fichiers NASA", "2, 6"),
               ("Archivage HDFS en Parquet, analyses batch", "Bronze, Silver et Gold ; indicateurs en Spark SQL", "4"),
               ("Trois techniques ML, puis tuning", "Régression linéaire, forêt aléatoire, gradient boosting ; huit réglages du GBT", "5"),
-              ("Référence simple, train et test séparés, MAE ou RMSE", "Médiane ; séparation par moteur ; test officiel NASA utilisé une seule fois", "5"),
+              ("Analyse exploratoire des données (EDA)", "Statistiques, distributions et corrélations calculées avec Spark (`batch/eda.py`)", "2 bis"),
+              ("Référence simple, train et test séparés, MAE, RMSE et R²", "Médiane ; séparation par moteur ; test officiel NASA utilisé une seule fois", "5"),
               ("Modèle chargé au démarrage du streaming", "`PipelineModel` relu depuis HDFS après contrôle du manifeste", "6"),
               ("Prédictions et indicateurs dans une base", "PostgreSQL : tables `predictions`, `batch_kpis`, `model_registry`", "6"),
               ("Tableau de bord actualisé (bonus)", "Streamlit, rafraîchi toutes les 5 secondes", "6"),
@@ -432,6 +564,99 @@ story += [section("2. Cas métier, données et qualité"),
                "Bronze au 22 novembre 2026, date du calcul des indicateurs."),
           PageBreak()]
 
+def thousands(value):
+    return f"{int(value):,}".replace(",", " ")
+
+
+def eda_row(name, split="train"):
+    row = EDA_DESCRIBE[split, name]
+    return (f"`{name}`", number(row["mean"]), number(row["std"]), number(row["min"]),
+            number(row["median"]), number(row["max"]), thousands(row["iqr_outliers"]))
+
+
+EDA_SHOWN = ["cycle", "op_setting_1", "op_setting_2", "sensor_04", "sensor_07",
+             "sensor_09", "sensor_11", "sensor_12", "sensor_14"]
+STRONGEST = sorted(((abs(value), name, value) for name, value in EDA_CORR.items()
+                    if name.startswith("sensor_")), reverse=True)[:4]
+REDUNDANT = sorted(EDA_PAIRS.items(), key=lambda item: -abs(item[1]))
+CORRELATED_PAIRS = sum(abs(value) > 0.8 for value in EDA_PAIRS.values())
+AT_CAP = sum(int(row["at_cap"]) for row in read_csv(EDA / "rul_histogram.csv"))
+SHIFT = {name: abs(float(EDA_DESCRIBE["test", name]["mean"]) - float(EDA_DESCRIBE["train", name]["mean"]))
+         / float(EDA_DESCRIBE["train", name]["std"])
+         for name in EDA_VARIABLES}
+NULLS = sum(int(row["nulls"]) for row in EDA_DESCRIBE.values())
+LIFE = {split: sorted(cycles for s, cycles in EDA_LIFETIMES if s == split) for split in ("train", "test")}
+
+story += [section("2 bis. Analyse exploratoire des données (EDA)"),
+          para(f"L'analyse est calculée avec Spark (`batch/eda.py`, `Correlation` de `pyspark.ml.stat` et Spark SQL) sur "
+               f"Silver ({thousands(EDA_TRAIN_ROWS)} lignes d'entraînement) et sur Bronze dédoublonné "
+               f"({thousands(EDA_DESCRIBE['test', 'cycle']['count'])} lignes de test). Chaque résultat est un petit fichier "
+               "CSV, archivé dans `docs/evidence/eda/` ; les figures en sont tirées sans autre calcul. "
+               "Les corrélations sont celles de Pearson avec le RUL plafonné à 125 ; elles ne mesurent que "
+               "les liens linéaires."),
+          sub("Statistiques descriptives (entraînement ; les 25 variables sont dans `describe.csv`)"),
+          table(["Variable", "Moyenne", "Écart type", "Min", "Médiane", "Max", "Hors IQR"],
+                [eda_row(name) for name in EDA_SHOWN]
+                + [("7 colonnes constantes *", "-", "0", "-", "-", "-", "0")],
+                [98, 68, 68, 62, 62, 62, 48]),
+          Spacer(1, 4),
+          para("<b>*</b> `op_setting_3` et les capteurs 01, 05, 10, 16, 18, 19. <i>Hors IQR</i> : lignes situées à plus de "
+               "1,5 écart interquartile des quartiles.", "MutedX"),
+          para(f"<b>Qualité.</b> Aucune valeur manquante ({NULLS} sur les {len(EDA_DESCRIBE)} couples division-variable). Les valeurs "
+               "« hors IQR » sont nombreuses pour `sensor_09` et `sensor_14` "
+               f"({thousands(EDA_DESCRIBE['train', 'sensor_09']['iqr_outliers'])} et {thousands(EDA_DESCRIBE['train', 'sensor_14']['iqr_outliers'])} lignes) ; "
+               "ces deux capteurs mesurent la vitesse de rotation, qui diffère d'un moteur à l'autre : la distribution est "
+               "asymétrique plutôt qu'erronée. Aucune ligne n'est supprimée, et les arbres de décision ne sont pas sensibles "
+               "aux valeurs extrêmes."),
+          sub("Distributions : durée de vie et cible"),
+          Table([[lifetime_chart(), rul_chart()]], colWidths=[249, 249],
+                style=[("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]),
+          para("Figure 1. À gauche, nombre de moteurs par durée observée (classes de 25 cycles). À droite, nombre de lignes "
+               "d'entraînement par classe de 10 cycles de RUL.", "MutedX"),
+          para(f"Les moteurs d'entraînement vont jusqu'à la panne : {LIFE['train'][0]} à {LIFE['train'][-1]} cycles, médiane "
+               f"{KPIS['trajectory_median_cycles', 'all']:.0f}. "
+               f"Les trajectoires de test sont coupées avant la panne et donc plus courtes ({LIFE['test'][0]} à {LIFE['test'][-1]} cycles, "
+               f"moyenne {decimal(sum(LIFE['test']) / 100, 0)} contre {decimal(sum(LIFE['train']) / 100, 0)}). "
+               f"Le plafond à 125 est le trait dominant de la cible : {thousands(AT_CAP)} lignes, soit "
+               f"{AT_CAP / EDA_TRAIN_ROWS * 100:.0f} % de l'entraînement, ont exactement un RUL de 125. "
+               "Le modèle voit donc surtout des moteurs sains, ce qui justifie l'analyse de l'erreur par niveau de RUL "
+               "en section 5."),
+          PageBreak(),
+          sub("Corrélations"),
+          Table([[correlation_chart(), heatmap_chart()]], colWidths=[249, 249],
+                style=[("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                       ("VALIGN", (0, 0), (-1, -1), "TOP")]),
+          para("Figure 2. À gauche, corrélation de chaque variable avec le RUL (rouge : positive, bleu : négative). À droite, "
+               "corrélation entre les 18 variables non constantes (`sNN` = `sensor_NN`, `op1`/`op2` = réglages 1 et 2).", "MutedX"),
+          bullet("<b>Des capteurs fortement liés à l'usure.</b> " + ", ".join(
+              f"`{name}` ({decimal(value, 2)})" for _, name, value in STRONGEST)
+              + f", et `cycle` ({decimal(EDA_CORR['cycle'], 2)}). Un capteur dont la valeur monte quand le RUL baisse a une "
+              "corrélation négative : le signe dépend seulement du sens de la dérive du capteur."),
+          bullet("<b>Des réglages sans effet linéaire.</b> `op_setting_1` et `op_setting_2` ont une corrélation proche de "
+                 f"{decimal(EDA_CORR['op_setting_1'], 2)} avec le RUL : FD001 n'a qu'une condition de vol, ces réglages ne "
+                 "sont que du bruit. `sensor_06` est lui aussi presque sans lien "
+                 f"({decimal(EDA_CORR['sensor_06'], 2)})."),
+          bullet(f"<b>Des variables redondantes.</b> {CORRELATED_PAIRS} paires sur {len(EDA_PAIRS)} dépassent 0,8 en valeur absolue ; la plus "
+                 f"forte est `{REDUNDANT[0][0][0]}` / `{REDUNDANT[0][0][1]}` ({decimal(REDUNDANT[0][1], 2)}), deux mesures de la vitesse "
+                 "de rotation (brute et corrigée). Les capteurs bougent ensemble avec l'usure : une régression linéaire serait "
+                 "instable sur ces colonnes, alors que les arbres tolèrent la redondance."),
+          bullet(f"<b>Test et entraînement se ressemblent, à l'âge près.</b> Pour chaque variable, nous comparons les moyennes des deux "
+                 f"divisions en écarts types : l'écart est de {decimal(sorted(SHIFT.values())[len(SHIFT) // 2], 2)} en médiane, et le plus fort "
+                 f"concerne `{max(SHIFT, key=SHIFT.get)}` ({decimal(max(SHIFT.values()), 2)}). Les trajectoires de test s'arrêtent plus tôt : "
+                 "leurs capteurs sont en moyenne moins dégradés, ce qui reflète l'âge et non un changement de distribution."),
+          sub("Ce que l'EDA décide pour la suite"),
+          table(["Constat", "Conséquence dans le projet"], [
+              ("7 colonnes constantes", "Aucune information ; cause de l'échec de la régression linéaire (section 5). Conservées dans le contrat, ignorées par les arbres"),
+              ("Capteurs 11, 04, 12, 07 fortement corrélés au RUL", "Attendu pour ce mode de panne ; `sensor_11` est aussi la variable la plus importante du GBT"),
+              ("Paires de capteurs redondantes", "Modèles à base d'arbres préférés ; la régression linéaire exigerait une sélection de variables"),
+              (f"{AT_CAP / EDA_TRAIN_ROWS * 100:.0f} % des lignes au plafond de 125", "Cible plafonnée justifiée ; erreur analysée par niveau de RUL"),
+              ("Test plus jeune que l'entraînement", "Le score du test n'est pas directement comparable à celui de la validation (section 5)"),
+          ], [175, 323]),
+          Spacer(1, 4),
+          para("Une corrélation forte ne suffit pas à désigner la variable la plus utile au modèle : `cycle` a une corrélation de "
+               f"{decimal(EDA_CORR['cycle'], 2)} avec le RUL mais une importance de 21 % dans le GBT, contre 39 % pour `sensor_11`.", "SmallX"),
+          PageBreak()]
+
 story += [section("3. Architecture et lancement"), architecture_diagram(),
           sub("Rôle des conteneurs"),
           table(["Conteneur", "Rôle", "Version", "Ressources"], [
@@ -459,7 +684,7 @@ story += [section("3. Architecture et lancement"), architecture_diagram(),
                "et 450 Mo sur <b>chaque</b> worker. L'archive et l'inférence tournent ainsi en même temps, chacune "
                "répartie sur les deux workers. Un troisième job doit attendre : on arrête donc l'archive avant un "
                "entraînement."),
-          figure("spark_master_2026-12-17.jpg", 450, "Figure 1. Interface du master Spark le 17 décembre 2026 : deux workers actifs, "
+          figure("spark_master_2026-12-17.jpg", 450, "Figure 3. Interface du master Spark le 17 décembre 2026 : deux workers actifs, "
                  "quatre cœurs utilisés, archive et inférence en cours d'exécution."),
           sub("Guide de lancement"),
           table(["Étape", "Commande", "Vérification"], [
@@ -500,7 +725,7 @@ story += [section("4. Analyse batch"),
           Table([[sensor_chart("sensor_11", "sensor_11 : pression compresseur HP"),
                   sensor_chart("sensor_04", "sensor_04 : température turbine BP")]], colWidths=[249, 249],
                 style=[("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]),
-          para("Figure 2. Moyenne par bande de 50 cycles, 100 moteurs d'entraînement (indicateurs Gold).", "MutedX"),
+          para("Figure 4. Moyenne par bande de 50 cycles, 100 moteurs d'entraînement (indicateurs Gold).", "MutedX"),
           para("Les deux courbes montent régulièrement avec l'âge du moteur. La pression `sensor_11` passe de "
                f"{decimal(KPIS['sensor_11_mean', 'train:001'])} à {decimal(KPIS['sensor_11_mean', 'train:351'])}, et la "
                f"température `sensor_04` de {decimal(KPIS['sensor_04_mean', 'train:001'], 1)} à "
@@ -524,13 +749,18 @@ story += [section("5. Modélisation et évaluation"),
                       ("Forêt aléatoire", float(RF["rmse"])), ("GBT, meilleur réglage", float(GBT[0]["rmse"]))],
                      highlight=("GBT, meilleur réglage",)),
           Spacer(1, 6),
-          table(["Technique", "Paramètres", "RMSE", "MAE"], [
-              ("Référence : médiane", "105 cycles, apprise sur les 80 moteurs", decimal(B0["rmse"]), decimal(B0["mae"])),
-              ("1. LinearRegression, 25 variables", "`regParam=0.1`", "10 366 296 (échec)", "8 591 059"),
-              ("1 bis. Idem, sans colonnes constantes *", "`regParam=0.1`, 18 variables", "25,89", "22,12"),
-              ("2. RandomForestRegressor", "50 arbres, profondeur 8", decimal(RF["rmse"]), decimal(RF["mae"])),
-              ("3. GBTRegressor", "profondeur 5, 60 itérations, pas 0,05", decimal(GBT[0]["rmse"]), decimal(GBT[0]["mae"])),
-          ], [190, 153, 95, 60]),
+          table(["Technique", "Paramètres", "RMSE", "MAE", "R²"], [
+              ("Référence : médiane", "105 cycles, apprise sur les 80 moteurs", decimal(B0["rmse"]), decimal(B0["mae"]), decimal(r2_of("B0"))),
+              ("1. LinearRegression, 25 variables", "`regParam=0.1`", "10 366 296 (échec)", "8 591 059", "-1,7 x 10<super>11</super>"),
+              ("1 bis. Idem, sans colonnes constantes *", "`regParam=0.1`, 18 variables", "25,89", "22,12", decimal(r2_of("M1bis"))),
+              ("2. RandomForestRegressor", "50 arbres, profondeur 8", decimal(RF["rmse"]), decimal(RF["mae"]), decimal(r2_of("M2"))),
+              ("3. GBTRegressor", "profondeur 5, 60 itérations, pas 0,05", decimal(GBT[0]["rmse"]), decimal(GBT[0]["mae"]), decimal(r2_of("M3", maxDepth=5, maxIter=60, stepSize=0.05))),
+          ], [150, 135, 90, 58, 65]),
+          Spacer(1, 4),
+          para("Le <b>R²</b> (coefficient de détermination) compare l'erreur du modèle à celle d'une réponse constante égale à la "
+               "moyenne : 1 est parfait, 0 ne fait pas mieux que la moyenne et une valeur négative fait pire. Les mêmes 60 points "
+               "servent aux trois métriques, calculées avec `RegressionEvaluator` ; les RMSE et MAE retrouvent exactement celles de "
+               "`comparison.csv`, ce qui prouve que ce sont les mêmes modèles."),
           Spacer(1, 6),
           para("<b>* Pourquoi la régression linéaire a échoué.</b> Lors de la comparaison initiale, son erreur dépassait dix millions. "
                "Le journal Spark donne la cause : <i>singular covariance matrix</i>. Les sept colonnes constantes rendent la "
@@ -541,37 +771,45 @@ story += [section("5. Modélisation et évaluation"),
           sub("Réglage du modèle retenu (tuning)"),
           para("Nous avons choisi le GBT et fait varier trois paramètres : la profondeur des arbres, le nombre d'arbres "
                "(itérations) et le pas d'apprentissage, soit huit combinaisons."),
-          table(["Profondeur", "Itérations", "Pas", "RMSE validation", "MAE validation"], [
+          table(["Profondeur", "Itérations", "Pas", "RMSE validation", "MAE validation", "R² validation"], [
               (json.loads(row["params"])["maxDepth"],
                json.loads(row["params"])["maxIter"],
                decimal(json.loads(row["params"])["stepSize"]),
-               ("<b>%s</b> (retenu)" if row is GBT[0] else "%s") % decimal(row["rmse"]), decimal(row["mae"]))
+               ("<b>%s</b> (retenu)" if row is GBT[0] else "%s") % decimal(row["rmse"]), decimal(row["mae"]),
+               decimal(r2_of("M3", **json.loads(row["params"]))))
               for row in sorted(GBT, key=lambda item: (
                   json.loads(item["params"])["maxDepth"],
                   json.loads(item["params"])["maxIter"],
                   json.loads(item["params"])["stepSize"],
               ))
-          ], [85, 85, 75, 135, 118]),
+          ], [65, 65, 55, 115, 100, 98]),
           Spacer(1, 6),
           para("À profondeur et pas égaux, passer de 30 à 60 arbres améliore toujours le score. Les arbres de profondeur 5 "
                "font toujours mieux que ceux de profondeur 3. Le gagnant ne devance le second que de "
                f"{decimal(float(GBT[1]['rmse']) - float(GBT[0]['rmse']), 3)} cycle : sur 60 points, un écart aussi faible ne "
                "permet pas de conclure. Le choix du GBT est argumenté, celui du pas l'est beaucoup moins."),
           sub("Résultat sur le test officiel NASA"),
-          table(["Évaluation", "RMSE", "MAE", "Points"], [
-              ("Validation", decimal(GBT[0]["rmse"]), decimal(GBT[0]["mae"]), "60 (20 moteurs, 3 instants)"),
-              ("<b>Test officiel, GBT v001</b>", f"<b>{decimal(TEST_RMSE)}</b>", f"<b>{decimal(TEST_MAE)}</b>", "100 moteurs, dernier cycle observé"),
-              ("Test officiel, médiane", decimal(MEDIAN_RMSE), decimal(mae([(t, 105.0) for t, _ in TEST])), "Les mêmes 100 moteurs"),
-          ], [170, 70, 70, 188]),
+          table(["Évaluation", "RMSE", "MAE", "R²", "Points"], [
+              ("Validation", decimal(GBT[0]["rmse"]), decimal(GBT[0]["mae"]), decimal(r2_of("M3", maxDepth=5, maxIter=60, stepSize=0.05)), "60 (20 moteurs, 3 instants)"),
+              ("<b>Test officiel, GBT v001</b>", f"<b>{decimal(TEST_RMSE)}</b>", f"<b>{decimal(TEST_MAE)}</b>", f"<b>{decimal(TEST_R2)}</b>", "100 moteurs, dernier cycle observé"),
+              ("Test officiel, médiane", decimal(MEDIAN_RMSE), decimal(mae([(t, 105.0) for t, _ in TEST])), decimal(TEST_R2_MEDIAN), "Les mêmes 100 moteurs"),
+          ], [150, 60, 60, 60, 168]),
           Spacer(1, 6),
           para(f"Le modèle divise l'erreur de la référence par {decimal(MEDIAN_RMSE / TEST_RMSE, 1)} et explique "
                f"{TEST_R2 * 100:.0f} % de la variance (R² de {decimal(TEST_R2)}). L'erreur est de 10 cycles ou moins pour {WITHIN[10]} "
                f"moteurs sur 100, et de 20 ou moins pour {WITHIN[20]}. Le test donne un meilleur score que la validation, ce qui "
                "peut surprendre. L'explication la plus probable est la composition des deux échantillons : 67 moteurs test "
                "sur 100 ont plus de 50 cycles restants, souvent près du plafond, alors que la validation vise la fin de vie."),
+          para(f"<b>Lecture du R².</b> Il vaut {decimal(TEST_R2)} sur le test mais seulement "
+               f"{decimal(r2_of('M3', maxDepth=5, maxIter=60, stepSize=0.05))} sur la validation, alors que la RMSE est du même ordre "
+               "(17 et 22 cycles). La raison est que le R² dépend de la dispersion de la cible : l'écart type du RUL est de "
+               f"{decimal(VALIDATION_STD, 1)} cycles sur les 60 points de validation, tous pris entre 60 % et 90 % de la vie, contre "
+               f"{decimal(TEST_STD, 1)} sur les 100 moteurs de test, qui vont du début à la fin de vie. Une même erreur de 20 cycles "
+               "donne donc un R² plus faible sur un échantillon homogène. Le R² ne remplace pas la RMSE : il sert à situer "
+               "un modèle par rapport à la réponse « la moyenne », et la médiane (R² négatif sur le test) en est le contre-exemple. "
+               "Il ne dit pas non plus si l'erreur est petite près de la panne, d'où le tableau suivant."),
           KeepTogether([scatter_chart(),
-                        para("Figure 3. RUL prédit et RUL réel pour les 100 moteurs du test officiel.", "MutedX")]),
-          PageBreak(),
+                        para("Figure 5. RUL prédit et RUL réel pour les 100 moteurs du test officiel.", "MutedX")]),
           sub("L'erreur est-elle acceptable là où elle compte ?"),
           table(["RUL réel", "Moteurs", "RMSE", "MAE", "Erreur moyenne signée"], [
               (label, len(pairs), decimal(rmse(pairs)), decimal(mae(pairs)),
@@ -595,8 +833,8 @@ story += [section("5. Modélisation et évaluation"),
                f"{CONFUSION[0][0]} sont justes. Une réponse simple, en exploitation, serait de relever le seuil critique pour "
                "échanger quelques fausses alertes contre moins de pannes manquées."),
           sub("Ce que le modèle utilise"),
-          hbar_chart([(name, value * 100) for name, value in IMPORTANCES[:8]], label_width=100, places=1),
-          para("Figure 4. Importance des huit premières variables du modèle v001, en % du total (lue dans le modèle sauvegardé).", "MutedX"),
+          KeepTogether([hbar_chart([(name, value * 100) for name, value in IMPORTANCES[:8]], label_width=100, places=1),
+                        para("Figure 6. Importance des huit premières variables du modèle v001, en % du total (lue dans le modèle sauvegardé).", "MutedX")]),
           para("`sensor_11`, la pression en sortie du compresseur haute pression, pèse 39 % à lui seul. C'est cohérent avec le "
                "mode de panne simulé dans FD001, la dégradation de ce compresseur. L'âge (`cycle`) vient ensuite avec 21 %. "
                "Les sept colonnes constantes ont une importance nulle."),
@@ -648,7 +886,7 @@ story += [section("6. Streaming et restitution"),
                "réelles : l'arrêt de Kafka, et celui de PostgreSQL <i>pendant</i> une écriture de l'inférence. La logique de "
                "reprise de cette écriture est couverte par des tests unitaires."),
           sub("Tableau de bord"),
-          figure("dashboard_2026-12-17.jpg", 285, "Figure 5. Tableau de bord après le flux du 17 décembre : 100 moteurs suivis, 12 critiques, "
+          figure("dashboard_2026-12-17.jpg", 285, "Figure 7. Tableau de bord après le flux du 17 décembre : 100 moteurs suivis, 12 critiques, "
                  "16 à surveiller. Le moteur 49 est sélectionné : son RUL estimé chute nettement en fin de trajectoire."),
           PageBreak()]
 
@@ -659,7 +897,7 @@ story += [section("7. Bilan : difficultés, solutions et limites"),
               ("L'enregistrement des métadonnées du modèle échouait après l'entraînement", "Conversion des données en `bytearray` pour l'API Hadoop"),
               ("Des champs interdits passaient inaperçus, car `from_json` ignore les clés inconnues", "Comparaison de la liste exacte des clés du message brut"),
               ("Une prédiction infinie aurait été ramenée à 125, donc affichée comme saine", "Toute valeur non finie fait échouer le micro-lot"),
-              ("Les tests Spark étaient ignorés, même dans le conteneur", "Chemins PySpark corrigés : 112 tests réussis, 0 ignoré"),
+              ("Les tests Spark étaient ignorés, même dans le conteneur", "Chemins PySpark corrigés : 115 tests réussis, 0 ignoré"),
               ("La régression linéaire divergeait", "Cause identifiée : sept colonnes constantes (section 5)"),
           ], [235, 263]),
           sub("Limites"),

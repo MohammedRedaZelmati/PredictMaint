@@ -1,0 +1,6 @@
+EDA describe: 50 rows -> hdfs://namenode:8020/smartpredict/gold/eda/describe
+EDA corr_rul: 25 rows -> hdfs://namenode:8020/smartpredict/gold/eda/corr_rul
+EDA corr_matrix: 324 rows -> hdfs://namenode:8020/smartpredict/gold/eda/corr_matrix
+EDA lifetimes: 200 rows -> hdfs://namenode:8020/smartpredict/gold/eda/lifetimes
+EDA rul_histogram: 13 rows -> hdfs://namenode:8020/smartpredict/gold/eda/rul_histogram
+EDA sensor_by_rul: 195 rows -> hdfs://namenode:8020/smartpredict/gold/eda/sensor_by_rul
